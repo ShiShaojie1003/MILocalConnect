@@ -1,6 +1,6 @@
 import CoreGraphics
 import Foundation
-import MiConnectCore
+import MILocalConnectCore
 
 /// View-space input for a trackpad scroll translated into a single phone touch.
 struct MirrorTrackpadScrollStart {

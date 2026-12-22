@@ -2,8 +2,8 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP_NAME="MiConnectLite"
-BUNDLE_ID="com.cakeal.miconnectlite"
+APP_NAME="MILocalConnect"
+BUNDLE_ID="com.shishaojie1003.milocalconnect"
 APP_VERSION="0.2.1"
 BUILD_CONFIGURATION="release"
 OUT_DIR=""
@@ -124,9 +124,9 @@ RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 
 export MACOSX_DEPLOYMENT_TARGET="14.0"
 
-# Keep C header synchronized between crates/mc-ffi and SwiftPM CMiConnectFFI.
+# Keep C header synchronized between crates/mc-ffi and SwiftPM CMILocalConnectFFI.
 cp "${ROOT_DIR}/crates/mc-ffi/include/mc_ffi.h" \
-   "${ROOT_DIR}/macos/MiConnectLite/Sources/CMiConnectFFI/include/mc_ffi.h"
+   "${ROOT_DIR}/macos/MILocalConnect/Sources/CMILocalConnectFFI/include/mc_ffi.h"
 
 echo "==> Building Rust static library (mc-ffi ${BUILD_CONFIGURATION}, ${RUST_TARGET})..."
 cargo build --profile "${CARGO_PROFILE}" --locked --target "${RUST_TARGET}" -p mc-ffi --manifest-path "${ROOT_DIR}/Cargo.toml"
@@ -139,13 +139,13 @@ fi
 
 echo "==> Building Swift menu bar app (${APP_NAME} ${BUILD_CONFIGURATION}, arch=${TARGET_ARCH})..."
 # Swift Build in Xcode 27 records the deployment target as the linked SDK.
-SWIFT_BUILD=(swift build --build-system native -c "${BUILD_CONFIGURATION}" --arch "${TARGET_ARCH}" --sdk "${SDK_PATH}" --package-path "${ROOT_DIR}/macos/MiConnectLite")
+SWIFT_BUILD=(swift build --build-system native -c "${BUILD_CONFIGURATION}" --arch "${TARGET_ARCH}" --sdk "${SDK_PATH}" --package-path "${ROOT_DIR}/macos/MILocalConnect")
 export MC_FFI_LIB_DIR="${RUST_LIB_DIR}"
 "${SWIFT_BUILD[@]}"
 
 BIN_DIR="$("${SWIFT_BUILD[@]}" --show-bin-path)"
 SWIFT_BIN="${BIN_DIR}/${APP_NAME}"
-MIRROR_BIN="${BIN_DIR}/MiConnectMirror"
+MIRROR_BIN="${BIN_DIR}/MILocalConnectMirror"
 if [[ ! -x "${SWIFT_BIN}" ]]; then
     echo "error: built binary not found at ${SWIFT_BIN}" >&2
     exit 1
@@ -159,11 +159,11 @@ echo "==> Assembling ${APP_BUNDLE} (version=${APP_VERSION}, bundle_id=${BUNDLE_I
 rm -rf "${APP_BUNDLE}"
 mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 cp "${SWIFT_BIN}" "${MACOS_DIR}/${APP_NAME}"
-cp "${MIRROR_BIN}" "${MACOS_DIR}/MiConnectMirror"
+cp "${MIRROR_BIN}" "${MACOS_DIR}/MILocalConnectMirror"
 if [[ "${BUILD_CONFIGURATION}" == "release" ]]; then
     rm -rf "${STALE_BUNDLE}"
     strip -x "${MACOS_DIR}/${APP_NAME}" || true
-    strip -x "${MACOS_DIR}/MiConnectMirror" || true
+    strip -x "${MACOS_DIR}/MILocalConnectMirror" || true
 fi
 
 echo "==> Compiling application icon assets..."
@@ -214,9 +214,9 @@ cat > "${CONTENTS_DIR}/Info.plist" <<PLIST
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>MiConnectLite 需要本地网络权限以通过 mDNS 发现同一局域网内的小米手机并传输文件与剪贴板。</string>
+    <string>MILocalConnect 需要本地网络权限以通过 mDNS 发现同一局域网内的小米手机并传输文件与剪贴板。</string>
     <key>NSBluetoothAlwaysUsageDescription</key>
-    <string>MiConnectLite 需要蓝牙权限以被动扫描附近小米手机的广播信息（仅提取局域网 IP 与端口，不建立蓝牙连接）。</string>
+    <string>MILocalConnect 需要蓝牙权限以被动扫描附近小米手机的广播信息（仅提取局域网 IP 与端口，不建立蓝牙连接）。</string>
     <key>NSBonjourServices</key>
     <array>
         <string>_lyra-mdns._udp</string>
@@ -228,7 +228,7 @@ PLIST
 echo "==> Ad-hoc signing ${APP_BUNDLE}..."
 codesign --force --deep --sign - "${APP_BUNDLE}"
 
-for executable in "${APP_NAME}" MiConnectMirror; do
+for executable in "${APP_NAME}" MILocalConnectMirror; do
     binary="${MACOS_DIR}/${executable}"
     built_arch="$(lipo -archs "${binary}")"
     linked_sdk="$(xcrun vtool -show-build "${binary}" | awk '$1 == "sdk" { print $2; exit }')"

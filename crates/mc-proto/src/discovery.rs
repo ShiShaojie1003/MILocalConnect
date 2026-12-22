@@ -1121,11 +1121,11 @@ mod tests {
     fn rebadging_replaces_the_understood_fields() {
         let source = Advert::from_base64(SAMPLE_B64).expect("decodes");
         let target = crate::did::DidShort::parse("0F1E2D3C").unwrap();
-        let rebadged = source.rebadge(target, [0x12, 0x34], "mi-connect-lite");
+        let rebadged = source.rebadge(target, [0x12, 0x34], "MILocalConnect");
 
         assert_eq!(rebadged.device_id(), target);
         assert_eq!(rebadged.account_hash(), [0x12, 0x34]);
-        assert_eq!(rebadged.model_name(), Some("mi-connect-lite"));
+        assert_eq!(rebadged.model_name(), Some("MILocalConnect"));
         // The framing bytes before the device id are carried over untouched.
         assert_eq!(
             &rebadged.as_bytes()[..ADVERT_DID_RANGE.start],
@@ -1209,8 +1209,8 @@ mod tests {
     #[test]
     fn computer_advert_with_account_round_trips_00_41_0e_layout() {
         let did = crate::did::DidShort::parse("0F1E2D3C").unwrap();
-        let advert = ComputerAdvert::with_account(did, [0xA1, 0xB2], "MiConnectLite Test", 60_868);
-        let bytes = advert.rebadge(did, "MiConnectLite Test");
+        let advert = ComputerAdvert::with_account(did, [0xA1, 0xB2], "MILocalConnect Test", 60_868);
+        let bytes = advert.rebadge(did, "MILocalConnect Test");
         assert_eq!(
             &bytes[..3],
             &[0x00, 0x41, crate::platform::lyra_device_type()]
@@ -1224,7 +1224,7 @@ mod tests {
 
         let parsed = ComputerAdvert::parse(&bytes).expect("parses 00 41 0e");
         assert_eq!(parsed, advert);
-        assert_eq!(parsed.name, "MiConnectLite Test");
+        assert_eq!(parsed.name, "MILocalConnect Test");
         assert_eq!(Advert::from_bytes(bytes).unwrap().link_port(), Some(60_868));
     }
 

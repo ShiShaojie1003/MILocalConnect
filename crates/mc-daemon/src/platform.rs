@@ -12,7 +12,7 @@ use mc_proto::platform::FALLBACK_DEVICE_NAME;
 const CLI_FALLBACK_NAME: &str = "MacBook (mcl)";
 /// Fallback name the FFI host used before platform-aware naming (macOS only).
 #[cfg(not(windows))]
-const FFI_FALLBACK_NAME: &str = "MacBook (MiConnectLite)";
+const FFI_FALLBACK_NAME: &str = "MacBook (MILocalConnect)";
 /// On Windows the neutral fallback replaces the historical macOS strings.
 #[cfg(windows)]
 const CLI_FALLBACK_NAME: &str = FALLBACK_DEVICE_NAME;
@@ -62,7 +62,7 @@ pub fn cli_default_device_name() -> String {
 ///
 /// Windows uses the real computer name, falling back to
 /// [`FALLBACK_DEVICE_NAME`]; macOS keeps its historical
-/// `MacBook (MiConnectLite)` fallback.
+/// `MacBook (MILocalConnect)` fallback.
 #[must_use]
 pub fn ffi_default_device_name() -> String {
     platform_or_fallback(FFI_FALLBACK_NAME)
@@ -89,8 +89,8 @@ mod tests {
     #[test]
     fn explicit_names_are_kept_verbatim() {
         assert_eq!(
-            effective_device_name("MiConnectLite-Windows"),
-            "MiConnectLite-Windows"
+            effective_device_name("MILocalConnect-Windows"),
+            "MILocalConnect-Windows"
         );
         assert_eq!(effective_device_name("  我的电脑  "), "  我的电脑  ");
     }
@@ -108,14 +108,14 @@ mod tests {
             assert_eq!(effective_device_name("   "), expected);
             // The historical macOS fallbacks must never be the Windows default.
             assert_ne!(cli, "MacBook (mcl)");
-            assert_ne!(ffi, "MacBook (MiConnectLite)");
+            assert_ne!(ffi, "MacBook (MILocalConnect)");
             if host_name().is_none() {
                 assert_eq!(cli, FALLBACK_DEVICE_NAME);
                 assert!(!cli.contains("MacBook"));
             }
         } else {
             assert_eq!(cli, "MacBook (mcl)");
-            assert_eq!(ffi, "MacBook (MiConnectLite)");
+            assert_eq!(ffi, "MacBook (MILocalConnect)");
             assert_eq!(effective_device_name(""), "");
         }
     }

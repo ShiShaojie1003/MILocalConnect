@@ -1,4 +1,4 @@
-import MiConnectCore
+import MILocalConnectCore
 import SwiftUI
 
 struct RecentAppsView: View {

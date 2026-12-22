@@ -1,4 +1,4 @@
-//! `mcl` — the mi-connect-lite command line entry point.
+//! `mcl` — the MILocalConnect command line entry point.
 //!
 //! This binary is the only executable in the workspace. Milestone M0 gives it
 //! just enough surface to prove the crates link and to make the crate split
@@ -597,11 +597,11 @@ fn advertise(
 
     let (advert, shape) = match template {
         Some(template) => (
-            template.rebadge(did, template.account_hash(), "mi-connect-lite"),
+            template.rebadge(did, template.account_hash(), "MILocalConnect"),
             "rebadged from a captured peer",
         ),
         None => (
-            Advert::synthetic(did, [0xA1, 0xB2], "mi-connect-lite", 0),
+            Advert::synthetic(did, [0xA1, 0xB2], "MILocalConnect", 0),
             "synthetic placeholder",
         ),
     };

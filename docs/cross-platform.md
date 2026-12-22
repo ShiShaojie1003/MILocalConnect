@@ -16,7 +16,7 @@
 | 设备合并与缓存 | `mc-core::peers`、`mc-daemon::native_send::probe_peers_batch`；`peers.json` 读写 | 上报扫描结果、设备 Pin 与列表交互 | 同左，直接调用 Rust API |
 | 剪贴板连接策略 | `mc-core::clipboard`：自动连接、退避、手动控制与媒体互斥 | 经 FFI 上报状态、执行手动操作 | 直接调用，进程内上报状态 |
 | 剪贴板编解码与防回环 | `mc-clipboard::{codec,sync}`、`mc-proto::message_center` | `NSPasteboard` 读写；Swift `AppModel` 仍维护一份敏感格式过滤 | `mc-clipboard` Win32 后端与注册格式判断；预取文本摘要后写入共享状态 |
-| 投屏协议与会话 | `mc-mirror`、`mc-daemon::native_mirror`：控制通道、RTSP/RTP、TS 解封装、输入映射、生命周期与视口策略 | `MiConnectMirror` 辅助进程、VideoToolbox 解码与显示 | GPUI 窗口、Media Foundation 解码、D3D11 VideoProcessor 覆盖窗口直出，失败时回退 CPU |
+| 投屏协议与会话 | `mc-mirror`、`mc-daemon::native_mirror`：控制通道、RTSP/RTP、TS 解封装、输入映射、生命周期与视口策略 | `MILocalConnectMirror` 辅助进程、VideoToolbox 解码与显示 | GPUI 窗口、Media Foundation 解码、D3D11 VideoProcessor 覆盖窗口直出，失败时回退 CPU |
 | 独立应用、接力、跨端拖拽 | `mc-core::mirror`、`mc-mirror::wire`、`mc-proto::channel`、`mc-daemon` 的握手、子屏/协同发流与拖拽状态 | `RecentAppsView`、`MirrorWindowController`、拖放与 `NSFilePromiseProvider` | `mirror/picker.rs`、GPUI 窗口、`synergy` 传流、资源管理器落盘与定位 |
 | 音频 | `mc-mirror` 的格式协商与时间戳等纯规则；`mc-daemon` 取流 | Core Audio 播放 | Media Foundation AAC-LC / S16LE PCM 解码 + `waveOut` |
 | 手机相机 | `mc-core::camera`、`mc-daemon::native_camera`：关联、取流、裁切/旋转状态与本地 TS 服务 | AVFoundation 预览、OBS Virtual Camera 直推 | GPUI 预览、Media Foundation 解码、本地 HTTP MPEG-TS 流 |

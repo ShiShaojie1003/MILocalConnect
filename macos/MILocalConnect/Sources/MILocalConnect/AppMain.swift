@@ -1,7 +1,7 @@
 import AppKit
 import Combine
 import Darwin
-import MiConnectCore
+import MILocalConnectCore
 import SwiftUI
 
 private final class KeyableMenuPanel: NSPanel {
@@ -49,7 +49,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let logDir = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Logs/mcl")
         try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
-        let logURL = logDir.appendingPathComponent("miconnectlite.log")
+        let logURL = logDir.appendingPathComponent("milocalconnect.log")
         if let attrs = try? FileManager.default.attributesOfItem(atPath: logURL.path),
            let size = attrs[.size] as? NSNumber,
            size.int64Value > 2 * 1024 * 1024
@@ -79,7 +79,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             )
             button.imagePosition = .imageOnly
             button.imageScaling = .scaleProportionallyDown
-            button.toolTip = "MiConnectLite"
+            button.toolTip = "MILocalConnect"
             button.target = self
             button.action = #selector(statusItemClicked(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
@@ -277,7 +277,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             closeMenuPanel()
         }
         let menu = NSMenu()
-        menu.addItem(withTitle: "打开 MiConnectLite 面板", action: #selector(openPopoverFromMenu), keyEquivalent: "")
+        menu.addItem(withTitle: "打开 MILocalConnect 面板", action: #selector(openPopoverFromMenu), keyEquivalent: "")
         menu.addItem(withTitle: "显示快速发送接收框", action: #selector(showShelfFromMenu), keyEquivalent: "")
         menu.addItem(withTitle: "刷新附近小米设备", action: #selector(refreshPeersFromMenu), keyEquivalent: "r")
         menu.addItem(withTitle: "打开接收目录", action: #selector(openInboxFromMenu), keyEquivalent: "")
@@ -285,7 +285,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let serviceTitle = appModel.isServiceRunning ? "重启后台服务" : "启动后台服务"
         menu.addItem(withTitle: serviceTitle, action: #selector(restartServiceFromMenu), keyEquivalent: "")
         menu.addItem(.separator())
-        menu.addItem(withTitle: "退出 MiConnectLite", action: #selector(quitApp), keyEquivalent: "q")
+        menu.addItem(withTitle: "退出 MILocalConnect", action: #selector(quitApp), keyEquivalent: "q")
         for item in menu.items {
             item.target = self
         }

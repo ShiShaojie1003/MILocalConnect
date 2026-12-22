@@ -1,4 +1,4 @@
-import CMiConnectFFI
+import CMILocalConnectFFI
 import Foundation
 
 public enum RustCoreError: LocalizedError, Sendable {

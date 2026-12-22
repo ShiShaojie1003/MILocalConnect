@@ -3,7 +3,7 @@ import CoreMedia
 import CoreMediaIO
 import CoreVideo
 import Foundation
-import MiConnectCore
+import MILocalConnectCore
 import VideoToolbox
 
 enum ObsVirtualCameraError: LocalizedError {

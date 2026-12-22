@@ -18,7 +18,7 @@ members = [
 version = "0.2.1"
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/cakeal/mi-connect-lite"
+repository = "https://github.com/ShiShaojie1003/MILocalConnect"
 
 [workspace.dependencies]
 # Internal crates

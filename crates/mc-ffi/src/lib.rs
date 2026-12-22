@@ -1,4 +1,4 @@
-//! C-ABI static library exposing `mi-connect-lite` native capabilities to Swift.
+//! C-ABI static library exposing `MILocalConnect` native capabilities to Swift.
 //!
 //! All functions use a uniform UTF-8 JSON envelope (`{"ok": ...}` or `{"error": "..."}`)
 //! returned as heap-allocated C strings freed via [`mc_string_free`]. Raw `unsafe`
@@ -513,7 +513,7 @@ fn probe_peer_value(
     let local_hash = bundle.as_ref().map(|b| b.uid_hash_hex.as_str());
     let timeout = Duration::from_millis(u64::from(timeout_ms.clamp(300, 10_000)));
     let name = if device_name.trim().is_empty() {
-        "MiConnectLite"
+        "MILocalConnect"
     } else {
         device_name.trim()
     };
@@ -535,7 +535,7 @@ fn probe_manual_peer_value(
     let local_hash = bundle.as_ref().map(|b| b.uid_hash_hex.as_str());
     let timeout = Duration::from_millis(u64::from(timeout_ms.clamp(300, 10_000)));
     let name = if device_name.trim().is_empty() {
-        "MiConnectLite"
+        "MILocalConnect"
     } else {
         device_name.trim()
     };
@@ -1423,7 +1423,7 @@ mod capi {
             // SAFETY: caller passes valid NUL-terminated strings or NULL.
             let addr = unsafe { read_c_str(peer_addr, "peer_addr") }?;
             let name = if device_name.is_null() {
-                "MiConnectLite"
+                "MILocalConnect"
             } else {
                 // SAFETY: non-null caller pointer is NUL-terminated UTF-8.
                 unsafe { read_c_str(device_name, "device_name") }?
@@ -2975,7 +2975,7 @@ mod tests {
             "expected server_started event in {events_json}"
         );
 
-        let clip_c = CString::new("hello MiConnectLite clipboard").unwrap();
+        let clip_c = CString::new("hello MILocalConnect clipboard").unwrap();
         let push_ptr = unsafe { mc_service_push_clipboard_text(handle, clip_c.as_ptr()) };
         let push_json = unsafe { CStr::from_ptr(push_ptr) }
             .to_str()

@@ -1,7 +1,7 @@
 import AppKit
 import AVFoundation
 import Foundation
-import MiConnectCore
+import MILocalConnectCore
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -858,7 +858,7 @@ private final class MirrorWindowDragView: NSView {
 }
 
 /// Phone mirror window powered by Rust `mc_mirror` + VideoToolbox, hosted inside
-/// the on-demand `MiConnectMirror` helper executable so closing releases 100% of resources.
+/// the on-demand `MILocalConnectMirror` helper executable so closing releases 100% of resources.
 @MainActor
 public final class MirrorWindowController: NSWindowController, NSWindowDelegate {
     private let peerLabel: String

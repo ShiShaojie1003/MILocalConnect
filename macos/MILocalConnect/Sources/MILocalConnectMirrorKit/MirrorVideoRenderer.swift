@@ -1,7 +1,7 @@
 import AVFoundation
 import CoreMedia
 import Foundation
-import MiConnectCore
+import MILocalConnectCore
 
 public struct ParsedAccessUnit: Sendable, Equatable {
     public let vpsList: [Data]

@@ -3,7 +3,7 @@ import Foundation
 /// The menu-bar app and mirror helper share this preference within the same app bundle.
 public enum MirrorGesturePreference {
     private static let key = "mcl.mirrorGestureTakeoverEnabled"
-    public static let didChange = Notification.Name("com.cakeal.miconnectlite.mirrorGesturePreferenceChanged")
+    public static let didChange = Notification.Name("com.shishaojie1003.milocalconnect.mirrorGesturePreferenceChanged")
 
     public static var isEnabled: Bool {
         UserDefaults.standard.object(forKey: key) as? Bool ?? true

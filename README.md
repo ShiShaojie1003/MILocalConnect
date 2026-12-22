@@ -1,10 +1,10 @@
-# mi-connect-lite
+# MILocalConnect
 
 > 非官方项目，与小米公司无隶属、合作、授权或背书关系。相关产品名称与商标归各自权利人所有。
 
 用 **Rust** 实现 HyperConnect / Lyra 跨平台互操作核心，macOS 客户端采用 **Rust + SwiftUI**，Windows 客户端采用 **Rust + GPUI**。**无需 Electron、不依赖官方「小米互联服务.app」，手机端也不用安装第三方伴侣 App**，直接与 HyperOS 的「小米互传」「妙享桌面」、跨设备剪贴板和通知能力互通。
 
-![MiConnectLite 界面展示](pic/展示.jpg)
+![MILocalConnect 界面展示](pic/展示.jpg)
 
 ## 功能
 
@@ -27,7 +27,7 @@
 <details>
 <summary>独立窗口平板模式</summary>
 
-![MiConnectLite 独立窗口平板模式](pic/独立窗口平板模式.jpeg)
+![MILocalConnect 独立窗口平板模式](pic/独立窗口平板模式.jpeg)
 
 </details>
 
@@ -41,7 +41,7 @@
 <details>
 <summary>手机相机推流obs</summary>
 
-![MiConnectLite 手机相机推流obs](pic/手机相机推流obs.jpeg)
+![MILocalConnect 手机相机推流obs](pic/手机相机推流obs.jpeg)
 
 </details>
 
@@ -54,12 +54,12 @@
 **低资源占用**
 - 两端都是原生实现，不运行 Electron：macOS 客户端使用 Rust + SwiftUI，Windows 客户端使用 Rust + GPUI（无 WebView、无 XAML）。
 
-| 指标 | MiConnectLite（Windows 版） | MiConnectLite（macOS 版） | 小米互联服务.app（官方） |
+| 指标 | MILocalConnect（Windows 版） | MILocalConnect（macOS 版） | 小米互联服务.app（官方） |
 | --- | ---: | ---: |
 | 应用体积 | 约 23 MB（x86_64 Release） | 12.4 MB（Apple Silicon） | 617.2 MB |
 | 常驻内存（未打开投屏） | 约 30 MB（进程工作集） | 约 22 MB |  约 600 MB |
 
-> macOS 版对比官方「小米互联服务.app」（Apple Silicon 本机实测）：体积 **12.4 MB** 对 617.2 MB，空闲常驻内存 **约 22 MB** 对约 600 MB。体积按 `du -sk` 统计；MiConnectLite 的空闲内存指未打开投屏时 `top` / `vmmap --summary` 的物理内存占用。Windows 数据来自本机 x86_64 Release 构建；内存为未打开投屏时进程工作集（`WorkingSet64`），包含共享页面，会随连接、面板与投屏会话变化。官方内存为 Electron 多进程架构的典型量级，不是同条件采样。
+> macOS 版对比官方「小米互联服务.app」（Apple Silicon 本机实测）：体积 **12.4 MB** 对 617.2 MB，空闲常驻内存 **约 22 MB** 对约 600 MB。体积按 `du -sk` 统计；MILocalConnect 的空闲内存指未打开投屏时 `top` / `vmmap --summary` 的物理内存占用。Windows 数据来自本机 x86_64 Release 构建；内存为未打开投屏时进程工作集（`WorkingSet64`），包含共享页面，会随连接、面板与投屏会话变化。官方内存为 Electron 多进程架构的典型量级，不是同条件采样。
 
 <details>
 <summary>Windows 11 界面截图</summary>
@@ -74,13 +74,13 @@
 
 ## 下载
 
-**[下载最新 Release](https://github.com/CakeAL/mi-connect-lite/releases/latest)**
+**[下载最新 Release](https://github.com/ShiShaojie1003/MILocalConnect/releases/latest)**
 
 | 系统 | 架构 | Release 资产 |
 | --- | --- | --- |
-| macOS 14+ | Apple Silicon（arm64） | `MiConnectLite-<version>-macos-arm64.zip` |
-| macOS 14+ | Intel（x86_64） | `MiConnectLite-<version>-macos-x86_64.zip` |
-| Windows 11 | x86_64 | `MiConnectLite-<version>-windows-x86_64.zip` |
+| macOS 14+ | Apple Silicon（arm64） | `MILocalConnect-<version>-macos-arm64.zip` |
+| macOS 14+ | Intel（x86_64） | `MILocalConnect-<version>-macos-x86_64.zip` |
+| Windows 11 | x86_64 | `MILocalConnect-<version>-windows-x86_64.zip` |
 
 macOS 的 Apple Silicon 与 Intel 是两份独立构建，请按芯片选择。Release 同时提供 `SHA256SUMS.txt`，用于校验全部压缩包。
 
@@ -96,7 +96,7 @@ macOS 的 Apple Silicon 与 Intel 是两份独立构建，请按芯片选择。R
 
 ```sh
 ./scripts/build-macos-app.sh
-open target/macos/MiConnectLite.app
+open target/macos/MILocalConnect.app
 ```
 
 首次启动请允许「本地网络」与「蓝牙」权限；接管三指手势还需辅助功能 / 输入监控权限。`--arch arm64|x86_64` 可指定架构，参数与交叉构建说明见 [AGENTS.md](AGENTS.md)。
@@ -107,7 +107,7 @@ open target/macos/MiConnectLite.app
 powershell -ExecutionPolicy Bypass -File apps\desktop-gpui\build.ps1 -Release
 ```
 
-产物为 `C:\mcl-target\release\MiConnectLite.exe`。调试构建、无头测试与排错见 [Windows 壳 README](apps/desktop-gpui/README.md)，首次运行可参考 [防火墙放行脚本](tools/windows/setup-firewall.ps1)。
+产物为 `C:\mcl-target\release\MILocalConnect.exe`。调试构建、无头测试与排错见 [Windows 壳 README](apps/desktop-gpui/README.md)，首次运行可参考 [防火墙放行脚本](tools/windows/setup-firewall.ps1)。
 
 **GitHub Actions**：
 
@@ -127,9 +127,13 @@ powershell -ExecutionPolicy Bypass -File apps\desktop-gpui\build.ps1 -Release
 ## 已知限制
 
 - 剪贴板同步目前只支持短文本（≤ 3072 字节）；超长文本与图片的按需拉取尚未完善。
-- 使用 `MiConnectLite.app` 或 `mcl native-*` 前，请退出官方「小米互联服务.app」，避免竞争 mDNS 身份与端口。
+- 使用 `MILocalConnect.app` 或 `mcl native-*` 前，请退出官方「小米互联服务.app」，避免竞争 mDNS 身份与端口。
 - Windows 的 HEVC 投屏与手机相机依赖系统已安装的 Media Foundation HEVC 解码器（OEM HEVC 视频扩展或显卡 MFT）；缺少 HEVC 组件时，应用会在启动媒体功能时提示并可一键跳转 Microsoft Store。
 - Windows 的 OBS 桥接只提供本地 HTTP MPEG-TS 拉流，不像 macOS 支持 OBS Virtual Camera 直推；Windows 无法在无驱动的情况下全局接管系统三指手势，且从浏览器或第三方文件管理器拖起文件不会自动弹出托盘快传小窗。完整差异见 [Windows 客户端](docs/windows-port.md)。
+
+## 来源与致谢
+
+本项目在 [CakeAL/mi-connect-lite](https://github.com/CakeAL/mi-connect-lite)（MIT License）的基础上更名为 MILocalConnect 并独立维护，感谢原作者的开源工作。历史版本（≤ v0.2.1）的发布产物与下载链接仍保留在原仓库的 Releases 页面。
 
 ## License
 
@@ -144,7 +148,7 @@ powershell -ExecutionPolicy Bypass -File apps\desktop-gpui\build.ps1 -Release
 
 ### 1. 无官方关联与商标声明（Non-Affiliation & Trademarks）
 
-- **mi-connect-lite / MiConnectLite** 为完全独立的第三方开源软件项目，与小米科技有限责任公司（Xiaomi Inc.）及其任何关联公司均无隶属、合作、授权、赞助或背书关系。
+- **MILocalConnect** 为完全独立的第三方开源软件项目，与小米科技有限责任公司（Xiaomi Inc.）及其任何关联公司均无隶属、合作、授权、赞助或背书关系。
 - 本仓库文档、界面或代码中提及的 “Xiaomi”、“小米”、“HyperOS / 澎湃互联”、“MIUI”、“小米互传”、“MiShare”、“妙享桌面”、“Lyra” 等产品名称与注册商标均为其各自权利人的合法财产，此处仅作**互操作兼容性说明**之用。
 - 本仓库**不包含**任何厂商专有二进制文件、闭源动态库、官方应用资源、官方私钥或受版权保护的原始代码；全部实现均为面向跨平台协议互操作的独立原创 Rust / Swift 代码。
 
@@ -155,7 +159,7 @@ powershell -ExecutionPolicy Bypass -File apps\desktop-gpui\build.ps1 -Release
 
 ### 3. 账号认证与数据隐私（Account & Privacy Notice）
 
-- **mi-connect-lite / MiConnectLite** 不设任何第三方云端中转服务器。扫码登录由用户主动发起并直接与官方 Passport / 云端接口通信，生成的本地密钥、证书与凭据存储在每用户配置目录的 `mcl` 下（Windows 为 `%APPDATA%\mcl\`，macOS / Unix 为 `~/.config/mcl/`，Unix 权限为 `0600`）；局域网传输（mDNS、UDP/KCP、TCP）及 BLE 辅助发现均在本地设备间直连完成。
+- **MILocalConnect** 不设任何第三方云端中转服务器。扫码登录由用户主动发起并直接与官方 Passport / 云端接口通信，生成的本地密钥、证书与凭据存储在每用户配置目录的 `mcl` 下（Windows 为 `%APPDATA%\mcl\`，macOS / Unix 为 `~/.config/mcl/`，Unix 权限为 `0600`）；局域网传输（mDNS、UDP/KCP、TCP）及 BLE 辅助发现均在本地设备间直连完成。
 - 使用第三方客户端登录账号或调用相关接口可能触发官方风控或违反部分服务条款，由此产生的一切账号限制、认证失效或兼容性问题由用户自行评估并承担责任。
 
 ### 4. 无担保与免责条款（No Warranty / Limitation of Liability）

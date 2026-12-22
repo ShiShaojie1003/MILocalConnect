@@ -105,7 +105,7 @@ impl Default for Settings {
         Self {
             settings_revision: SETTINGS_REVISION,
             device_name: mc_daemon::platform::host_name()
-                .unwrap_or_else(|| "MiConnectLite-Windows".to_owned()),
+                .unwrap_or_else(|| "MILocalConnect-Windows".to_owned()),
             clipboard: true,
             autostart_service: true,
             launch_at_login: false,
@@ -130,7 +130,7 @@ impl Settings {
     #[must_use]
     pub fn path() -> PathBuf {
         let base = std::env::var_os("APPDATA").map_or_else(|| PathBuf::from("."), PathBuf::from);
-        base.join("MiConnectLite").join("settings.json")
+        base.join("MILocalConnect").join("settings.json")
     }
 
     /// Loads the settings, falling back to defaults on any error.
@@ -198,7 +198,7 @@ impl Settings {
     /// * Revision 0 persisted a muted `mirror_default_volume: 0.0` default;
     ///   revision 1 adopts the audible default while preserving later explicit
     ///   mutes.
-    /// * Revision 1 and older persisted the hardcoded `"MiConnectLite-Windows"`
+    /// * Revision 1 and older persisted the hardcoded `"MILocalConnect-Windows"`
     ///   device name, making two Windows PCs look identical in nearby-device
     ///   lists; revision 2 replaces that untouched default with the real host
     ///   name while preserving custom names.
@@ -206,9 +206,9 @@ impl Settings {
         if self.settings_revision < 1 && self.mirror_default_volume <= 0.000_1 {
             self.mirror_default_volume = DEFAULT_MIRROR_VOLUME;
         }
-        if self.settings_revision < 2 && self.device_name == "MiConnectLite-Windows" {
+        if self.settings_revision < 2 && self.device_name == "MILocalConnect-Windows" {
             self.device_name = mc_daemon::platform::host_name()
-                .unwrap_or_else(|| "MiConnectLite-Windows".to_owned());
+                .unwrap_or_else(|| "MILocalConnect-Windows".to_owned());
         }
         if self.settings_revision < SETTINGS_REVISION {
             self.settings_revision = SETTINGS_REVISION;
@@ -285,7 +285,7 @@ mod tests {
     #[test]
     fn revision_one_migrates_legacy_default_windows_name_but_preserves_custom_name() {
         let mut legacy: Settings = serde_json::from_str(
-            r#"{"settings_revision":1,"device_name":"MiConnectLite-Windows"}"#,
+            r#"{"settings_revision":1,"device_name":"MILocalConnect-Windows"}"#,
         )
         .unwrap();
         legacy.migrate();
@@ -301,10 +301,10 @@ mod tests {
         assert_eq!(custom.device_name, "Office-PC");
 
         let mut explicit: Settings = serde_json::from_str(
-            r#"{"settings_revision":2,"device_name":"MiConnectLite-Windows"}"#,
+            r#"{"settings_revision":2,"device_name":"MILocalConnect-Windows"}"#,
         )
         .unwrap();
         explicit.migrate();
-        assert_eq!(explicit.device_name, "MiConnectLite-Windows");
+        assert_eq!(explicit.device_name, "MILocalConnect-Windows");
     }
 }

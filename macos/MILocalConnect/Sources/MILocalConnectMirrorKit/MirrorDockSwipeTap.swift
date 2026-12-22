@@ -1,5 +1,5 @@
 import AppKit
-import MiConnectCore
+import MILocalConnectCore
 
 /// Filters the private vertical Dock gesture within the focused mirror canvas.
 @MainActor

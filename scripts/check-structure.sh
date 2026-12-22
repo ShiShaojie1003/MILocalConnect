@@ -29,7 +29,7 @@ check_suppressions 'clippy::struct_excessive_bools' 7 \
 
 if ! cmp -s \
   crates/mc-ffi/include/mc_ffi.h \
-  macos/MiConnectLite/Sources/CMiConnectFFI/include/mc_ffi.h; then
+  macos/MILocalConnect/Sources/CMILocalConnectFFI/include/mc_ffi.h; then
   echo "the two mc_ffi.h copies have drifted; update both platform headers" >&2
   failed=1
 else

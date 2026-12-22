@@ -31,7 +31,7 @@ public final class BlePeerScanner: NSObject, CBCentralManagerDelegate, @unchecke
     private static let hintTtl: TimeInterval = 120
 
     private let fc66Uuid = CBUUID(string: XiaomiBleAdvertParser.serviceUuidString)
-    private let queue = DispatchQueue(label: "com.cakeal.miconnectlite.ble")
+    private let queue = DispatchQueue(label: "com.shishaojie1003.milocalconnect.ble")
     private var centralManager: CBCentralManager?
     private var recentHints: [String: (hint: BleLyraHint, seenAt: Date)] = [:]
     private var pendingContinuation: CheckedContinuation<[BleLyraHint], Never>?

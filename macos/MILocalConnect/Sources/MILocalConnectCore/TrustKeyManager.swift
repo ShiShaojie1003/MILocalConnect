@@ -29,7 +29,7 @@ public struct TrustCapability: Sendable, Equatable {
     public let publicKeyPKCS1Hex: String?
 }
 
-/// Manages `MiConnectLite`'s standalone RSA-2048 biometric trust keypair (`~/.config/mcl/trust_rsa.key`)
+/// Manages `MILocalConnect`'s standalone RSA-2048 biometric trust keypair (`~/.config/mcl/trust_rsa.key`)
 /// and on-demand `LocalAuthentication` Touch ID verification without accessing any vendor Keychain items.
 public struct TrustKeyStore: Sendable {
     public let directoryURL: URL

@@ -1,9 +1,9 @@
 //! Persistent rotating runtime log for the Windows GPUI shell.
 //!
-//! Writes timestamped lines to `%LOCALAPPDATA%\MiConnectLite\miconnectlite.log`
-//! (or `%MCL_LOG_DIR%\miconnectlite.log` when overridden in tests), truncating
+//! Writes timestamped lines to `%LOCALAPPDATA%\MILocalConnect\milocalconnect.log`
+//! (or `%MCL_LOG_DIR%\milocalconnect.log` when overridden in tests), truncating
 //! back to the tail once the file exceeds 2 MiB — matching the macOS app's
-//! `~/Library/Logs/mcl/miconnectlite.log` policy.
+//! `~/Library/Logs/mcl/milocalconnect.log` policy.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -23,16 +23,16 @@ static LOG_LOCK: Mutex<()> = Mutex::new(());
 #[must_use]
 pub fn log_path() -> PathBuf {
     if let Some(dir) = std::env::var_os("MCL_LOG_DIR") {
-        return PathBuf::from(dir).join("miconnectlite.log");
+        return PathBuf::from(dir).join("milocalconnect.log");
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         return PathBuf::from(local)
-            .join("MiConnectLite")
-            .join("miconnectlite.log");
+            .join("MILocalConnect")
+            .join("milocalconnect.log");
     }
     std::env::temp_dir()
-        .join("MiConnectLite")
-        .join("miconnectlite.log")
+        .join("MILocalConnect")
+        .join("milocalconnect.log")
 }
 
 /// Appends one tagged line to the persistent log file.
@@ -188,7 +188,7 @@ mod tests {
                 .unwrap_or_default()
                 .as_nanos()
         ));
-        let path = dir.join("miconnectlite.log");
+        let path = dir.join("milocalconnect.log");
         write_line_to(&path, "INFO", "hello\nworld");
         let content = fs::read_to_string(&path).expect("log file written");
         assert!(content.contains("[INFO] hello world"));

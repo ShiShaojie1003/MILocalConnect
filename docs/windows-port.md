@@ -1,6 +1,6 @@
 # Windows 客户端（Rust + GPUI）
 
-Windows 11 的 MiConnectLite 是 `apps/desktop-gpui` 下的纯 Rust 托盘应用：使用 [GPUI 0.3](https://crates.io/crates/gpui) 建立窗口，直接进程内调用 `crates/*` 的共享协议栈，没有 WebView、XAML 或子进程。构建、测试与界面实现见 [Windows 壳 README](../apps/desktop-gpui/README.md)。
+Windows 11 的 MILocalConnect 是 `apps/desktop-gpui` 下的纯 Rust 托盘应用：使用 [GPUI 0.3](https://crates.io/crates/gpui) 建立窗口，直接进程内调用 `crates/*` 的共享协议栈，没有 WebView、XAML 或子进程。构建、测试与界面实现见 [Windows 壳 README](../apps/desktop-gpui/README.md)。
 
 ## 功能
 
@@ -29,8 +29,8 @@ Windows 11 的 MiConnectLite 是 `apps/desktop-gpui` 下的纯 Rust 托盘应用
 
 **系统集成与资源占用**
 
-- Win32 托盘常驻、Win11 Fluent 风格自绘面板、浅/深主题、DPI 自适应，面板关闭收起到托盘；登录时自动启动写 `HKCU\...\Run\MiConnectLite`。
-- 应用内编辑本机广播名称、手动直连地址、独立应用包名与音量；周期检查 GitHub Release；运行日志写入 `%LOCALAPPDATA%\MiConnectLite\miconnectlite.log`（2 MiB 轮转）。
+- Win32 托盘常驻、Win11 Fluent 风格自绘面板、浅/深主题、DPI 自适应，面板关闭收起到托盘；登录时自动启动写 `HKCU\...\Run\MILocalConnect`。
+- 应用内编辑本机广播名称、手动直连地址、独立应用包名与音量；周期检查 GitHub Release；运行日志写入 `%LOCALAPPDATA%\MILocalConnect\milocalconnect.log`（2 MiB 轮转）。
 - 投屏/相机窗口关闭时解码器释放 D3D11 缓存并请求 DXGI 回收驱动缓存；最后一个媒体窗口关闭、面板关闭或应用启动完成后，在没有可见面板/快传小窗且无活动媒体时回收空闲工作集。主投屏路径跳过每帧 CPU 转色，并在有新访问单元排队时跳过过期画面的昂贵转换。
 
 ## 设备身份
@@ -55,14 +55,14 @@ Windows 与 macOS 都通过 `mc_proto::platform::lyra_device_type()` 上报 `14`
 
 - Windows 11（x86_64），不需要 WebView2。H.264 由系统自带解码器处理；HEVC 场景需要可用的 Media Foundation HEVC 解码器。
 - 首次运行可能触发 Windows 防火墙弹窗。需要放行 UDP 5353（mDNS）以及 KCP / Express / 二级通道使用的动态 UDP/TCP 端口；可在管理员终端运行 [防火墙放行脚本](../tools/windows/setup-firewall.ps1)。建议网络配置为「专用网络」。
-- `%APPDATA%\MiConnectLite\settings.json`：界面设置。
+- `%APPDATA%\MILocalConnect\settings.json`：界面设置。
 - `%APPDATA%\mcl\peers.json`：历史设备缓存；`%APPDATA%\mcl\notification-apps.json`：通知订阅名单。
 - `%APPDATA%\mcl\trust_rsa.key`：Windows Hello 跨端解锁的 CNG RSA-2048 私钥。
 - `%APPDATA%\mcl\config.toml`、`account.json`、`identity.json`、`device.key`：CLI 配置、扫码登录凭据、设备证书身份和匿名设备密钥。这些路径固定解析到每用户 Roaming 目录，不依赖进程的当前工作目录；从资源管理器或登录自启启动时位置一致。
-- 旧版曾把最后三项写到当前目录的 `.config\mcl\`（如便携目录 `MiConnectLite.exe` 旁）。新版首次启动会一次性导入同一账号的旧凭据到 `%APPDATA%\mcl\` 并写入 `.legacy-storage-migrated` 标记，旧文件保留作备份但不再读写；之后退出登录不会把旧凭据重新导入。
-- `%LOCALAPPDATA%\MiConnectLite\miconnectlite.log`：运行日志（2 MiB 轮转）。
+- 旧版曾把最后三项写到当前目录的 `.config\mcl\`（如便携目录 `MILocalConnect.exe` 旁）。新版首次启动会一次性导入同一账号的旧凭据到 `%APPDATA%\mcl\` 并写入 `.legacy-storage-migrated` 标记，旧文件保留作备份但不再读写；之后退出登录不会把旧凭据重新导入。
+- `%LOCALAPPDATA%\MILocalConnect\milocalconnect.log`：运行日志（2 MiB 轮转）。
 - 登录时自启只写 Run 键，没有守护进程式的自动重启；需要常驻时由托盘壳自身保持运行。
 
 ## 构建与验证
 
-Release 构建由 GitHub Actions 的 `Release MiConnectLite` 工作流在 `windows-latest` 上完成：校验发布版本与两个 `Cargo.toml` 一致，执行 `apps/desktop-gpui/build.ps1 -Release`、产物校验与打包，并尝试离屏截图冒烟；标签发布不运行完整的 fmt / clippy / 测试套件，也不随普通推送自动触发。推送 `v*` tag 时，Windows x86_64 压缩包和 macOS arm64 / x86_64 压缩包一起发布到 GitHub Release，Release 说明取自根目录 [CHANGELOG.md](../CHANGELOG.md) 的对应版本章节；发布前会统一校验文件的换行并验证全部 SHA-256。手动触发只上传工作流 artifact。完整检查在本地通过 `gate.ps1` / `scripts/check-structure.sh` 执行，命令见 [Windows 壳 README](../apps/desktop-gpui/README.md)。
+Release 构建由 GitHub Actions 的 `Release MILocalConnect` 工作流在 `windows-latest` 上完成：校验发布版本与两个 `Cargo.toml` 一致，执行 `apps/desktop-gpui/build.ps1 -Release`、产物校验与打包，并尝试离屏截图冒烟；标签发布不运行完整的 fmt / clippy / 测试套件，也不随普通推送自动触发。推送 `v*` tag 时，Windows x86_64 压缩包和 macOS arm64 / x86_64 压缩包一起发布到 GitHub Release，Release 说明取自根目录 [CHANGELOG.md](../CHANGELOG.md) 的对应版本章节；发布前会统一校验文件的换行并验证全部 SHA-256。手动触发只上传工作流 artifact。完整检查在本地通过 `gate.ps1` / `scripts/check-structure.sh` 执行，命令见 [Windows 壳 README](../apps/desktop-gpui/README.md)。

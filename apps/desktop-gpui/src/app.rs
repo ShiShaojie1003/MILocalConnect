@@ -27,7 +27,7 @@ use crate::settings::{MAX_MIRROR_VOLUME, Settings, mirror_volume_percent};
 use crate::ui::{self, argb, opaque};
 
 /// GitHub repository shown in the About card.
-const REPO_URL: &str = "https://github.com/CakeAL/mi-connect-lite";
+const REPO_URL: &str = "https://github.com/ShiShaojie1003/MILocalConnect";
 
 /// How often the view folds worker and tray events.
 const POLL_INTERVAL: Duration = Duration::from_millis(60);
@@ -3117,7 +3117,7 @@ impl RootView {
                 ClipboardLog {
                     direction: ClipboardDirection::Outgoing,
                     summary: "同步至手机（mesh #7）".to_owned(),
-                    detail: "https://github.com/CakeAL/mi-connect-lite".to_owned(),
+                    detail: "https://github.com/ShiShaojie1003/MILocalConnect".to_owned(),
                 },
                 ClipboardLog {
                     direction: ClipboardDirection::Incoming,
@@ -4233,7 +4233,7 @@ impl RootView {
                             "launch-at-login",
                             (
                                 "登录时自动启动",
-                                "登录 Windows 时在后台启动 MiConnectLite（写入当前用户的启动项）",
+                                "登录 Windows 时在后台启动 MILocalConnect（写入当前用户的启动项）",
                             ),
                             self.settings.launch_at_login,
                             p,
@@ -4245,7 +4245,7 @@ impl RootView {
                             "autostart",
                             (
                                 "启动时自动开启接收服务",
-                                "MiConnectLite 启动后立即广播并接收，不必再点「启动」",
+                                "MILocalConnect 启动后立即广播并接收，不必再点「启动」",
                             ),
                             self.settings.autostart_service,
                             p,
@@ -4613,7 +4613,7 @@ impl RootView {
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.))
-                                    .child(heading("MiConnectLite"))
+                                    .child(heading("MILocalConnect"))
                                     .child(caption(
                                         &format!(
                                             "版本 {} · 非官方的跨平台互操作客户端",
@@ -7058,7 +7058,8 @@ mod headless {
         panel.with(|view, _| {
             view.update_state = UpdateState::Available {
                 version: "v9.9.9".to_owned(),
-                url: "https://github.com/CakeAL/mi-connect-lite/releases/tag/v9.9.9".to_owned(),
+                url: "https://github.com/ShiShaojie1003/MILocalConnect/releases/tag/v9.9.9"
+                    .to_owned(),
             };
         });
         panel.open_tab(Tab::Settings);

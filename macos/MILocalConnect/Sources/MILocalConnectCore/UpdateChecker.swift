@@ -2,10 +2,10 @@ import Foundation
 
 public enum AppMetadata {
     public static let fallbackVersion = "0.2.1"
-    public static let githubRepoURL = URL(string: "https://github.com/CakeAL/mi-connect-lite")!
-    public static let githubReleasesURL = URL(string: "https://github.com/CakeAL/mi-connect-lite/releases")!
+    public static let githubRepoURL = URL(string: "https://github.com/ShiShaojie1003/MILocalConnect")!
+    public static let githubReleasesURL = URL(string: "https://github.com/ShiShaojie1003/MILocalConnect/releases")!
     public static let latestReleaseAPIURL = URL(
-        string: "https://api.github.com/repos/CakeAL/mi-connect-lite/releases/latest"
+        string: "https://api.github.com/repos/ShiShaojie1003/MILocalConnect/releases/latest"
     )!
 
     public static var currentVersion: String {
@@ -69,7 +69,7 @@ public enum UpdateChecker {
         request.httpMethod = "GET"
         request.timeoutInterval = 10
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        request.setValue("MiConnectLite/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+        request.setValue("MILocalConnect/\(currentVersion)", forHTTPHeaderField: "User-Agent")
 
         let session = URLSession(configuration: .ephemeral)
         defer { session.invalidateAndCancel() }

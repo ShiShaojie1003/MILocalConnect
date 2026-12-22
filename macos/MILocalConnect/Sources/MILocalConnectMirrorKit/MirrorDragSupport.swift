@@ -1,6 +1,6 @@
 import AppKit
 import Foundation
-import MiConnectCore
+import MILocalConnectCore
 import UniformTypeIdentifiers
 
 /// Extracts files, raw images, or plain text from an `NSDraggingInfo` pasteboard
@@ -17,7 +17,7 @@ enum MirrorDragPayloadExtractor {
 
     private static let maxExpandedFiles = 64
     private static let stagingDir: URL = FileManager.default.temporaryDirectory
-        .appendingPathComponent("mi-connect-lite-drag-in", isDirectory: true)
+        .appendingPathComponent("milocalconnect-drag-in", isDirectory: true)
 
     @MainActor
     static func extract(
@@ -158,7 +158,7 @@ final class PhoneDragPromiseCoordinator: NSObject, NSFilePromiseProviderDelegate
 
     private static let promiseQueue: OperationQueue = {
         let q = OperationQueue()
-        q.name = "com.miconnectlite.mirror.dragpromise"
+        q.name = "com.shishaojie1003.milocalconnect.mirror.dragpromise"
         q.qualityOfService = .userInitiated
         return q
     }()

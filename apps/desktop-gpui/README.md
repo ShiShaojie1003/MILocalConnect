@@ -1,4 +1,4 @@
-# MiConnectLite 桌面壳（GPUI，Windows）
+# MILocalConnect 桌面壳（GPUI，Windows）
 
 纯 Rust 的 Windows 11 托盘应用，界面基于上游 `gpui 0.3` / `gpui_platform 0.3`。它在进程内直接驱动 `crates/*` 的共享协议栈：接收服务、扫码登录、剪贴板/通知、投屏与相机都在同一进程内运行，没有 WebView、XAML、子进程或命令行窗口。功能清单与平台差异见 [Windows 客户端文档](../../docs/windows-port.md)。
 
@@ -10,7 +10,7 @@
 | `NSPasteboard` 剪贴板与系统通知 | `clipboard-win` 剪贴板后端与 WinRT Toast |
 | VideoToolbox / Core Audio | Media Foundation 解码；主投屏经 D3D11 VideoProcessor 直出穿透覆盖窗口，音频经 `waveOut` 播放 |
 | CoreBluetooth | WinRT `BluetoothLEAdvertisementWatcher` 解析 `FC66` 广播；解析规则来自共享 `mc-ble` |
-| launchd 自启 | 设置页写 `HKCU\...\Run\MiConnectLite`（与 `mcl install` 同一值） |
+| launchd 自启 | 设置页写 `HKCU\...\Run\MILocalConnect`（与 `mcl install` 同一值） |
 | Touch ID 跨端解锁 / OBS 直推 | Windows Hello（CNG RSA-2048 + `UserConsentVerifier`）/ 本地 HTTP MPEG-TS 流 |
 
 ## 代码入口
@@ -43,7 +43,7 @@
 
 依赖：Windows 11 x86_64、最新 stable Rust（MSVC 工具链）、CMake；Release 构建还需要 NASM（aws-lc-sys 汇编）。界面使用 `gpui 0.3` / `gpui_platform 0.3`。
 
-构建必须通过 `build.ps1`：它用 `vswhere` 初始化 MSVC 环境、把 Cargo 产物定向到 ASCII 路径 `C:\mcl-target`、按 profile 切换 aws-lc-sys 汇编（debug 走 C 回退，release 启用汇编），并在重新链接前结束正在运行的 `MiConnectLite`。
+构建必须通过 `build.ps1`：它用 `vswhere` 初始化 MSVC 环境、把 Cargo 产物定向到 ASCII 路径 `C:\mcl-target`、按 profile 切换 aws-lc-sys 汇编（debug 走 C 回退，release 启用汇编），并在重新链接前结束正在运行的 `MILocalConnect`。
 
 ```powershell
 # debug 构建（无需 NASM）
@@ -59,7 +59,7 @@ powershell -ExecutionPolicy Bypass -File apps\desktop-gpui\build.ps1 -Test
 powershell -ExecutionPolicy Bypass -File apps\desktop-gpui\build.ps1 -Clean
 ```
 
-产物输出到 `C:\mcl-target\debug\MiConnectLite.exe` 或 `C:\mcl-target\release\MiConnectLite.exe`。Release 构建无控制台窗口；需要诊断时可查看日志文件。
+产物输出到 `C:\mcl-target\debug\MILocalConnect.exe` 或 `C:\mcl-target\release\MILocalConnect.exe`。Release 构建无控制台窗口；需要诊断时可查看日志文件。
 
 ## 测试与门禁
 
@@ -81,7 +81,7 @@ cargo test --locked --features headless-tests
 离屏截图模式不激活窗口、跳过单实例检查、托盘与接收服务，可在常驻实例旁运行：
 
 ```powershell
-C:\mcl-target\release\MiConnectLite.exe --screenshot pic
+C:\mcl-target\release\MILocalConnect.exe --screenshot pic
 ```
 
 会在 `pic` 目录生成 `windows-{share,clipboard,account,settings}.png`；README 中的 Windows 截图即由该模式生成。
@@ -96,16 +96,16 @@ powershell -ExecutionPolicy Bypass -File tools\windows\setup-firewall.ps1
 
 脚本放行 mDNS UDP 5353、接收服务的动态 UDP/TCP 端口，并将活动网络配置为专用网络（可能与现有组网策略冲突时请手动配置防火墙）。
 
-- 界面设置：`%APPDATA%\MiConnectLite\settings.json`
+- 界面设置：`%APPDATA%\MILocalConnect\settings.json`
 - 账号凭据与设备身份：`%APPDATA%\mcl\account.json`、`%APPDATA%\mcl\identity.json`
 - CLI 配置与匿名设备密钥：`%APPDATA%\mcl\config.toml`、`%APPDATA%\mcl\device.key`
 - 历史设备缓存：`%APPDATA%\mcl\peers.json`
 - 通知订阅名单：`%APPDATA%\mcl\notification-apps.json`
 - Windows Hello 私钥：`%APPDATA%\mcl\trust_rsa.key`
-- 运行日志：`%LOCALAPPDATA%\MiConnectLite\miconnectlite.log`（2 MiB 轮转）
+- 运行日志：`%LOCALAPPDATA%\MILocalConnect\milocalconnect.log`（2 MiB 轮转）
 
 ## 发布工作流
 
-`.github/workflows/release.yml` 只负责标签发布：在推送 `v*` tag 或手动 `workflow_dispatch` 时运行，构建前校验标签（或手动输入的版本）与根 `Cargo.toml`、`apps/desktop-gpui/Cargo.toml` 的版本一致。`build-windows` job 在 `windows-latest` 上只执行 Release 构建、exe 校验与打包，并尝试离屏截图冒烟，不再跑 fmt / clippy / 测试；产物为 `MiConnectLite-<version>-windows-x86_64.zip` 与 `.sha256`。只有 tag 触发时 `release` job 才会把三平台产物和 `SHA256SUMS.txt` 发布到 GitHub Release；发布说明统一维护在根目录 [CHANGELOG.md](../../CHANGELOG.md)，由 `taiki-e/create-gh-release-action` 按标签版本读取对应章节创建 Release，再上传校验后的产物；发布前会统一 Windows 校验文件的 CRLF、用 `sha256sum --check` 校验全部压缩包；手动触发仅保留工作流 artifact。
+`.github/workflows/release.yml` 只负责标签发布：在推送 `v*` tag 或手动 `workflow_dispatch` 时运行，构建前校验标签（或手动输入的版本）与根 `Cargo.toml`、`apps/desktop-gpui/Cargo.toml` 的版本一致。`build-windows` job 在 `windows-latest` 上只执行 Release 构建、exe 校验与打包，并尝试离屏截图冒烟，不再跑 fmt / clippy / 测试；产物为 `MILocalConnect-<version>-windows-x86_64.zip` 与 `.sha256`。只有 tag 触发时 `release` job 才会把三平台产物和 `SHA256SUMS.txt` 发布到 GitHub Release；发布说明统一维护在根目录 [CHANGELOG.md](../../CHANGELOG.md)，由 `taiki-e/create-gh-release-action` 按标签版本读取对应章节创建 Release，再上传校验后的产物；发布前会统一 Windows 校验文件的 CRLF、用 `sha256sum --check` 校验全部压缩包；手动触发仅保留工作流 artifact。
 
 完整检查只在本地通过 `gate.ps1` / `scripts/check-structure.sh` 执行，GitHub Actions 不随每次推送自动跑测试套件。

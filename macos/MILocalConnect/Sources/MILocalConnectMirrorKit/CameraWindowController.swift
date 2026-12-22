@@ -1,7 +1,7 @@
 import AppKit
 import AVFoundation
 import Foundation
-import MiConnectCore
+import MILocalConnectCore
 import SwiftUI
 
 @MainActor

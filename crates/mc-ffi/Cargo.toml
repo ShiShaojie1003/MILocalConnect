@@ -1,6 +1,6 @@
 [package]
 name = "mc-ffi"
-description = "C-ABI static library exposing mi-connect-lite native protocol features to Swift."
+description = "C-ABI static library exposing MILocalConnect native protocol features to Swift."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

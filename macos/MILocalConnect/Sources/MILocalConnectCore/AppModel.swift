@@ -958,7 +958,7 @@ public final class AppModel: ObservableObject {
 
     public func openLogFile() {
         let logURL = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Logs/mcl/miconnectlite.log")
+            .appendingPathComponent("Library/Logs/mcl/milocalconnect.log")
         if FileManager.default.fileExists(atPath: logURL.path) {
             NSWorkspace.shared.activateFileViewerSelecting([logURL])
         } else {
@@ -1016,7 +1016,7 @@ public final class AppModel: ObservableObject {
             mirrors[key] = nil
         }
         guard let helperURL = resolveMirrorHelperURL() else {
-            showBanner("未找到 MiConnectMirror 投屏组件", isError: true)
+            showBanner("未找到 MILocalConnectMirror 投屏组件", isError: true)
             return
         }
         let proc = Process()
@@ -1127,7 +1127,7 @@ public final class AppModel: ObservableObject {
             cameras[key] = nil
         }
         guard let helperURL = resolveMirrorHelperURL() else {
-            showBanner("未找到 MiConnectMirror 组件", isError: true)
+            showBanner("未找到 MILocalConnectMirror 组件", isError: true)
             return
         }
         let proc = Process()
@@ -1230,11 +1230,11 @@ public final class AppModel: ObservableObject {
     private func resolveMirrorHelperURL() -> URL? {
         var candidates: [URL] = []
         if let exeURL = Bundle.main.executableURL {
-            candidates.append(exeURL.deletingLastPathComponent().appendingPathComponent("MiConnectMirror"))
+            candidates.append(exeURL.deletingLastPathComponent().appendingPathComponent("MILocalConnectMirror"))
         }
         if let arg0 = CommandLine.arguments.first, !arg0.isEmpty {
             let argURL = URL(fileURLWithPath: arg0).standardizedFileURL
-            candidates.append(argURL.deletingLastPathComponent().appendingPathComponent("MiConnectMirror"))
+            candidates.append(argURL.deletingLastPathComponent().appendingPathComponent("MILocalConnectMirror"))
         }
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0.path) }
     }
@@ -1264,7 +1264,7 @@ public final class AppModel: ObservableObject {
                UserDefaults.standard.string(forKey: Keys.lastNotifiedRelease) != latest
             {
                 UserDefaults.standard.set(latest, forKey: Keys.lastNotifiedRelease)
-                NotificationHelper.post(title: "MiConnectLite 有新版本", body: "版本 \(latest) 已发布，可前往设置下载。")
+                NotificationHelper.post(title: "MILocalConnect 有新版本", body: "版本 \(latest) 已发布，可前往设置下载。")
             }
         }
     }

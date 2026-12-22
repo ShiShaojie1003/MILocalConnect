@@ -1,4 +1,4 @@
-# AGENTS.md — mi-connect-lite 协作与开发指南
+# AGENTS.md — MILocalConnect 协作与开发指南
 
 本文件为在本仓库中工作的 AI 编码代理（Agent）和开发者提供统一的项目上下文、架构约束、验证标准与协作规范。
 
@@ -6,7 +6,7 @@
 
 ## 1. 项目定位与核心目标
 
-`mi-connect-lite` 是用 Rust 独立实现的小米互联（HyperConnect / Lyra）跨平台互联核心，同时提供 macOS（SwiftUI）与 Windows（Rust + GPUI）客户端。核心目标是**不运行 Electron、不依赖官方「小米互联服务.app」，也不要求手机端安装任何第三方伴侣 App**，直接与 HyperOS 系统自带的「小米互传」与跨设备剪贴板互通：
+`MILocalConnect` 是用 Rust 独立实现的小米互联（HyperConnect / Lyra）跨平台互联核心，同时提供 macOS（SwiftUI）与 Windows（Rust + GPUI）客户端。核心目标是**不运行 Electron、不依赖官方「小米互联服务.app」，也不要求手机端安装任何第三方伴侣 App**，直接与 HyperOS 系统自带的「小米互传」与跨设备剪贴板互通：
 
 1. **设备互认**：通过 `_lyra-mdns._udp` 实现手机与 Mac 互相发现（无账号 `00 40 0e` 计算机广播）。
 2. **双向文件收发**：支持手机 → 电脑自动接收（`mcl native-serve`）以及电脑 → 手机主动发送（`mcl native-send`），两个桌面客户端均接入同一套 Rust 核心。
@@ -56,7 +56,7 @@ crates/
   mc-ffi/           面向平台客户端的 C ABI 绑定
   mc-daemon/        mcl 唯一可执行文件（CLI、native-serve/send/clipboard、receive-probe、launchd）
 macos/
-  MiConnectLite/    macOS 原生菜单栏应用（SwiftUI）与 MiConnectMirror 投屏窗口进程
+  MILocalConnect/    macOS 原生菜单栏应用（SwiftUI）与 MILocalConnectMirror 投屏窗口进程
 scripts/
   build-macos-app.sh       一键编译 Rust 静态库、SwiftUI App 与生成 .app Bundle
   generate-app-icon.swift  生成 macOS 应用图标资产目录（最大 512×512）
@@ -145,11 +145,11 @@ GitHub Actions 中，`.github/workflows/release.yml` 只在 `v*` tag 或手动�
 
 ```sh
 ./scripts/build-macos-app.sh
-open target/macos/MiConnectLite.app
+open target/macos/MILocalConnect.app
 
 # 本地调试
 ./scripts/build-macos-app.sh --debug
-open target/macos/debug/MiConnectLite.app
+open target/macos/debug/MILocalConnect.app
 
 # 指定架构或版本号打包
 ./scripts/build-macos-app.sh --arch arm64 --version 0.2.1
@@ -191,8 +191,8 @@ open target/macos/debug/MiConnectLite.app
 ### 原生 CLI 使用与排错
 
 - **首次启动**：macOS 应用需要在系统弹窗中授予 **本地网络** 与 **蓝牙** 权限，才能通过 mDNS 与 BLE 发现同一局域网内的小米手机。
-- **退出官方 App**：使用 `MiConnectLite.app` 或 `mcl native-*` 前，请确保官方「小米互联服务.app」已完全退出，避免双方竞争 mDNS 身份与 UDP/TCP 端口。
-- **手机列表看不到 Mac**：确认手机与 Mac 在同一 Wi-Fi 局域网、手机已亮屏，且系统设置中已允许 `MiConnectLite` 使用「本地网络」权限。
+- **退出官方 App**：使用 `MILocalConnect.app` 或 `mcl native-*` 前，请确保官方「小米互联服务.app」已完全退出，避免双方竞争 mDNS 身份与 UDP/TCP 端口。
+- **手机列表看不到 Mac**：确认手机与 Mac 在同一 Wi-Fi 局域网、手机已亮屏，且系统设置中已允许 `MILocalConnect` 使用「本地网络」权限。
 - **`~/Downloads` 写入权限（TCC）**：macOS 的「文件与文件夹」隐私保护可能拦截后台进程写入 `~/Downloads`。如遇 0 字节写入失败，请在 **系统设置 → 隐私与安全性 → 文件与文件夹 / 完全磁盘访问** 中授权，或在设置/参数中改用 `--dir ~/MiConnect`。
 - **长文本 / 图片剪贴板**：当前原生剪贴板已支持短文本（≤ 3072 B）通过 `00150323` `MessageCenter` 实时广播；超长文本与图片懒加载拉取仍在持续完善中。
 

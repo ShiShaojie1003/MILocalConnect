@@ -2,8 +2,8 @@ import AppKit
 import Foundation
 import Security
 import Testing
-@testable import MiConnectCore
-@testable import MiConnectMirrorKit
+@testable import MILocalConnectCore
+@testable import MILocalConnectMirrorKit
 
 @Test
 func rustCoreAccountStatusAndServiceLifecycle() throws {
@@ -31,7 +31,7 @@ func rustCoreAccountStatusAndServiceLifecycle() throws {
     #expect(service.eventSequence() >= 1)
     #expect(service.setNotificationSync(false))
     #expect(service.reloadNotificationConfig())
-    try service.pushClipboardText("hello MiConnectLite")
+    try service.pushClipboardText("hello MILocalConnect")
 
     let events = try service.pollEvents()
     let hasServerStarted = events.contains { event in
@@ -177,22 +177,22 @@ func githubReleaseDecodesTagAndUrl() throws {
     let sample = """
     {
       "tag_name": "v0.2.0",
-      "name": "MiConnectLite 0.2.0",
-      "html_url": "https://github.com/CakeAL/mi-connect-lite/releases/tag/v0.2.0",
+      "name": "MILocalConnect 0.2.0",
+      "html_url": "https://github.com/ShiShaojie1003/MILocalConnect/releases/tag/v0.2.0",
       "published_at": "2026-12-05T12:00:00Z"
     }
     """
     let release = try JSONDecoder().decode(GitHubRelease.self, from: Data(sample.utf8))
     #expect(release.tagName == "v0.2.0")
-    #expect(release.name == "MiConnectLite 0.2.0")
-    #expect(release.htmlUrl == "https://github.com/CakeAL/mi-connect-lite/releases/tag/v0.2.0")
+    #expect(release.name == "MILocalConnect 0.2.0")
+    #expect(release.htmlUrl == "https://github.com/ShiShaojie1003/MILocalConnect/releases/tag/v0.2.0")
 }
 
 @Test
 func appMetadataDefaultsToVersion021() {
     #expect(AppMetadata.fallbackVersion == "0.2.1")
     #expect(AppMetadata.currentVersion == "0.2.1")
-    #expect(AppMetadata.githubRepoURL.absoluteString == "https://github.com/CakeAL/mi-connect-lite")
+    #expect(AppMetadata.githubRepoURL.absoluteString == "https://github.com/ShiShaojie1003/MILocalConnect")
 }
 
 @Test

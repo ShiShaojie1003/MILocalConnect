@@ -1,4 +1,4 @@
-//! MiConnectLite - Windows desktop shell built on GPUI.
+//! MILocalConnect - Windows desktop shell built on GPUI.
 //!
 //! The shell drives the pure-Rust Lyra protocol stack in-process: the receiver
 //! runs on a worker thread, the QR login runs on another, and every control is
@@ -102,7 +102,7 @@ impl gpui::AssetSource for Icons {
 ///
 /// Windows 11 drops WinRT toasts from processes that have no AUMID, so it is
 /// set once at startup and reused when creating the toast notifier.
-pub const APP_USER_MODEL_ID: &str = "CakeAL.MiConnectLite";
+pub const APP_USER_MODEL_ID: &str = "ShiShaojie1003.MILocalConnect";
 
 /// Set while a graceful quit is in progress.
 pub(crate) static QUITTING: AtomicBool = AtomicBool::new(false);
@@ -132,7 +132,7 @@ impl SingleInstance {
         // ERROR_ALREADY_ERRORS from earlier APIs would misread as "already
         // running" — reset it before creating.
         unsafe { SetLastError(windows::Win32::Foundation::WIN32_ERROR(0)) };
-        let handle = unsafe { CreateMutexW(None, false, w!("MiConnectLiteSingleInstance")).ok()? };
+        let handle = unsafe { CreateMutexW(None, false, w!("MILocalConnectSingleInstance")).ok()? };
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
             return None;
         }
@@ -200,7 +200,7 @@ fn main() {
                     // not clear to opaque white before the first painted frame.
                     window_background: WindowBackgroundAppearance::Transparent,
                     titlebar: Some(TitlebarOptions {
-                        title: Some(SharedString::from("MiConnectLite")),
+                        title: Some(SharedString::from("MILocalConnect")),
                         appears_transparent: true,
                         ..Default::default()
                     }),
@@ -240,7 +240,7 @@ fn main() {
             // sequence (tray/screenshot) behind the first panel so the handle is
             // always installed before tray callbacks can look it up.
             cx.spawn(async move |cx| {
-                let panel = panel.await.expect("open the MiConnectLite panel");
+                let panel = panel.await.expect("open the MILocalConnect panel");
                 let _ = PANEL_HANDLE.set(panel);
 
                 if let Some(dir) = screenshot_dir {

@@ -70,7 +70,7 @@ public struct PopoverRootView: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text("MiConnectLite")
+                    Text("MILocalConnect")
                         .font(.system(size: 13, weight: .semibold))
                     HStack(spacing: 4) {
                         Circle()
@@ -137,7 +137,7 @@ public struct PopoverRootView: View {
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
-            .help("退出 MiConnectLite")
+            .help("退出 MILocalConnect")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
@@ -899,7 +899,7 @@ public struct PopoverRootView: View {
             HStack(spacing: 10) {
                 AppBrandIconView(size: 26)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("MiConnectLite v\(appModel.appVersion)")
+                    Text("MILocalConnect v\(appModel.appVersion)")
                         .font(.system(size: 12, weight: .semibold))
                     Text("独立第三方跨端互操作客户端（Rust + SwiftUI，非官方）")
                         .font(.system(size: 10))

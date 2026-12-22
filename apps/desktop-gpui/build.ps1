@@ -1,11 +1,11 @@
-﻿# MiConnectLite GPUI shell build script (Windows).
+﻿# MILocalConnect GPUI shell build script (Windows).
 #
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File build.ps1           # debug build
 #   powershell -ExecutionPolicy Bypass -File build.ps1 -Release  # release build
 #   powershell -ExecutionPolicy Bypass -File build.ps1 -Test     # build + unit tests
 #
-# Output: C:\mcl-target\<profile>\MiConnectLite.exe
+# Output: C:\mcl-target\<profile>\MILocalConnect.exe
 #
 # Why this script exists: with a non-ASCII repo path, aws-lc-sys NASM/CMake
 # fails on source/artifact paths, so all C-toolchain artifacts go to the
@@ -78,7 +78,7 @@ Set-Location $PSScriptRoot
 
 # --- Build ---
 # A running instance locks the exe; stop it before relinking.
-Get-Process MiConnectLite, mcl-desktop-gpui -ErrorAction SilentlyContinue | Stop-Process -Force
+Get-Process MILocalConnect, mcl-desktop-gpui -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 300
 $profileArg = if ($Release) { "--release" } else { "" }
 if ($Test) {
@@ -89,19 +89,19 @@ cmd /c "cargo build --locked $profileArg 2>&1" | Select-Object -Last 8
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $dir = if ($Release) { "release" } else { "debug" }
-$projectArtifact = Join-Path $PSScriptRoot "target\$dir\MiConnectLite.exe"
+$projectArtifact = Join-Path $PSScriptRoot "target\$dir\MILocalConnect.exe"
 $installedDir = "C:\mcl-target\$dir"
-$installedExe = Join-Path $installedDir "MiConnectLite.exe"
+$installedExe = Join-Path $installedDir "MILocalConnect.exe"
 if ((Test-Path $projectArtifact) -and ((Resolve-Path $projectArtifact).Path -ne $installedExe)) {
     $installedHash = if (Test-Path $installedExe) { (Get-FileHash $installedExe -Algorithm SHA256).Hash } else { "" }
     $projectHash = (Get-FileHash $projectArtifact -Algorithm SHA256).Hash
     if ($installedHash -ne $projectHash) {
         New-Item -ItemType Directory -Force -Path $installedDir | Out-Null
         Copy-Item $projectArtifact $installedExe -Force
-        $projectPdb = Join-Path $PSScriptRoot "target\$dir\MiConnectLite.pdb"
+        $projectPdb = Join-Path $PSScriptRoot "target\$dir\MILocalConnect.pdb"
         if (Test-Path $projectPdb) {
-            Copy-Item $projectPdb (Join-Path $installedDir "MiConnectLite.pdb") -Force
+            Copy-Item $projectPdb (Join-Path $installedDir "MILocalConnect.pdb") -Force
         }
     }
 }
-Write-Host ("Done: C:\mcl-target\{0}\MiConnectLite.exe" -f $dir)
+Write-Host ("Done: C:\mcl-target\{0}\MILocalConnect.exe" -f $dir)

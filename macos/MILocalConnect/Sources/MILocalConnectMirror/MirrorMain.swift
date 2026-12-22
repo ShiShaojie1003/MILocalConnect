@@ -1,8 +1,8 @@
 import AppKit
 import Darwin
 import Foundation
-import MiConnectCore
-import MiConnectMirrorKit
+import MILocalConnectCore
+import MILocalConnectMirrorKit
 
 private struct MirrorLaunchArgs {
     let target: String?
@@ -266,7 +266,7 @@ final class MirrorAppDelegate: NSObject, NSApplicationDelegate {
         let logDir = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Logs/mcl")
         try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
-        let logURL = logDir.appendingPathComponent("miconnectlite.log")
+        let logURL = logDir.appendingPathComponent("milocalconnect.log")
         logURL.path.withCString { cPath in
             _ = freopen(cPath, "a", stdout)
             _ = freopen(cPath, "a", stderr)

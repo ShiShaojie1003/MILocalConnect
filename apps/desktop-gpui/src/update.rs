@@ -4,9 +4,9 @@ use std::time::Duration;
 
 /// Public release feed. GitHub returns 404 while the repository is private.
 const LATEST_RELEASE_URL: &str =
-    "https://api.github.com/repos/CakeAL/mi-connect-lite/releases/latest";
+    "https://api.github.com/repos/ShiShaojie1003/MILocalConnect/releases/latest";
 /// Fallback page when a release payload has no usable HTML URL.
-const RELEASES_URL: &str = "https://github.com/CakeAL/mi-connect-lite/releases";
+const RELEASES_URL: &str = "https://github.com/ShiShaojie1003/MILocalConnect/releases";
 
 /// The fields of a GitHub release the shell needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,7 +20,7 @@ pub struct ReleaseInfo {
 /// Fetches the latest GitHub release on a background thread.
 pub fn fetch_latest() -> Result<ReleaseInfo, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
-        .user_agent(concat!("MiConnectLite/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("MILocalConnect/", env!("CARGO_PKG_VERSION")))
         .timeout_global(Some(Duration::from_secs(10)))
         .http_status_as_error(false)
         .build()
@@ -98,14 +98,14 @@ mod tests {
     #[test]
     fn parses_release_json_and_rejects_unsafe_links() {
         let release = parse_release(
-            r#"{"tag_name":"v0.3.0","html_url":"https://github.com/CakeAL/mi-connect-lite/releases/tag/v0.3.0"}"#,
+            r#"{"tag_name":"v0.3.0","html_url":"https://github.com/ShiShaojie1003/MILocalConnect/releases/tag/v0.3.0"}"#,
         )
         .expect("release");
         assert_eq!(
             release,
             ReleaseInfo {
                 tag: "v0.3.0".to_owned(),
-                html_url: "https://github.com/CakeAL/mi-connect-lite/releases/tag/v0.3.0"
+                html_url: "https://github.com/ShiShaojie1003/MILocalConnect/releases/tag/v0.3.0"
                     .to_owned(),
             }
         );

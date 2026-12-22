@@ -1,4 +1,4 @@
-﻿# MiConnectLite gate: main workspace + GPUI shell.
+﻿# MILocalConnect gate: main workspace + GPUI shell.
 #
 # Usage: powershell -ExecutionPolicy Bypass -File gate.ps1
 #

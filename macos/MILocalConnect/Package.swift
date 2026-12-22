@@ -27,26 +27,26 @@ let rustLibDir: String = {
 }()
 
 let package = Package(
-    name: "MiConnectLite",
+    name: "MILocalConnect",
     platforms: [
         .macOS(.v14),
     ],
     products: [
-        .library(name: "MiConnectCore", targets: ["MiConnectCore"]),
-        .library(name: "MiConnectMirrorKit", targets: ["MiConnectMirrorKit"]),
-        .executable(name: "MiConnectLite", targets: ["MiConnectLite"]),
-        .executable(name: "MiConnectMirror", targets: ["MiConnectMirror"]),
+        .library(name: "MILocalConnectCore", targets: ["MILocalConnectCore"]),
+        .library(name: "MILocalConnectMirrorKit", targets: ["MILocalConnectMirrorKit"]),
+        .executable(name: "MILocalConnect", targets: ["MILocalConnect"]),
+        .executable(name: "MILocalConnectMirror", targets: ["MILocalConnectMirror"]),
     ],
     targets: [
         .target(
-            name: "CMiConnectFFI",
-            path: "Sources/CMiConnectFFI",
+            name: "CMILocalConnectFFI",
+            path: "Sources/CMILocalConnectFFI",
             publicHeadersPath: "include"
         ),
         .target(
-            name: "MiConnectCore",
-            dependencies: ["CMiConnectFFI"],
-            path: "Sources/MiConnectCore",
+            name: "MILocalConnectCore",
+            dependencies: ["CMILocalConnectFFI"],
+            path: "Sources/MILocalConnectCore",
             linkerSettings: [
                 .unsafeFlags(["-L\(rustLibDir)", "-lmc_ffi"]),
                 .linkedLibrary("resolv"),
@@ -61,9 +61,9 @@ let package = Package(
             ]
         ),
         .target(
-            name: "MiConnectMirrorKit",
-            dependencies: ["MiConnectCore"],
-            path: "Sources/MiConnectMirrorKit",
+            name: "MILocalConnectMirrorKit",
+            dependencies: ["MILocalConnectCore"],
+            path: "Sources/MILocalConnectMirrorKit",
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("AVFoundation"),
@@ -75,19 +75,19 @@ let package = Package(
             ]
         ),
         .executableTarget(
-            name: "MiConnectLite",
-            dependencies: ["MiConnectCore"],
-            path: "Sources/MiConnectLite"
+            name: "MILocalConnect",
+            dependencies: ["MILocalConnectCore"],
+            path: "Sources/MILocalConnect"
         ),
         .executableTarget(
-            name: "MiConnectMirror",
-            dependencies: ["MiConnectCore", "MiConnectMirrorKit"],
-            path: "Sources/MiConnectMirror"
+            name: "MILocalConnectMirror",
+            dependencies: ["MILocalConnectCore", "MILocalConnectMirrorKit"],
+            path: "Sources/MILocalConnectMirror"
         ),
         .testTarget(
-            name: "MiConnectLiteTests",
-            dependencies: ["MiConnectCore", "MiConnectMirrorKit"],
-            path: "Tests/MiConnectLiteTests"
+            name: "MILocalConnectTests",
+            dependencies: ["MILocalConnectCore", "MILocalConnectMirrorKit"],
+            path: "Tests/MILocalConnectTests"
         ),
     ]
 )

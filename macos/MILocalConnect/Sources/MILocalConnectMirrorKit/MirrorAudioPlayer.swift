@@ -1,6 +1,6 @@
 import AVFoundation
 import Foundation
-import MiConnectCore
+import MILocalConnectCore
 
 // Core Audio and the playback state are accessed on the serial audio queue.
 final class MirrorAudioPlayer: @unchecked Sendable {

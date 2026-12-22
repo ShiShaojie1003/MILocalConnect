@@ -189,6 +189,6 @@ mod tests {
             "\"C:\\Tools\\mcl.exe\" native-serve --dir \"C:\\Users\\a b\\Downloads\\MiConnect\""
         );
         assert_eq!(RUN_KEY, "Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-        assert_eq!(AUTOSTART_VALUE, "MiConnectLite");
+        assert_eq!(AUTOSTART_VALUE, "MILocalConnect");
     }
 }

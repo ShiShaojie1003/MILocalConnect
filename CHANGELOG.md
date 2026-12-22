@@ -1,8 +1,10 @@
 # Changelog
 
-MiConnectLite 的版本变更记录。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
+MILocalConnect（原 MiConnectLite）的版本变更记录。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
 发布时，GitHub Actions 会从本文件中读取与 `v*` 标签对应版本的章节作为 GitHub Release 说明。
+
+> 项目已更名为 MILocalConnect，仓库迁移至 [ShiShaojie1003/MILocalConnect](https://github.com/ShiShaojie1003/MILocalConnect)。以下 0.2.1 及更早版本的发布说明、资产文件与下载链接保留原样，指向历史仓库 [CakeAL/mi-connect-lite](https://github.com/CakeAL/mi-connect-lite)。
 
 ## [Unreleased]
 

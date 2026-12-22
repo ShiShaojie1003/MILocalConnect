@@ -33,7 +33,7 @@ pub const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
 /// Value name under the Run key (Windows); see [`RUN_KEY`].
 #[cfg(windows)]
-pub const AUTOSTART_VALUE: &str = "MiConnectLite";
+pub const AUTOSTART_VALUE: &str = "MILocalConnect";
 
 /// Workspace version, injected by Cargo at build time.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -400,14 +400,14 @@ mod tests {
     #[test]
     fn hello_reports_platform_identity_and_caller_name() {
         let did = DidShort::parse("0F1E2D3C").expect("literal did");
-        let hello = HelloRole::Initiator.build(did, "MiConnectLite-Windows", "A1B2");
-        assert_eq!(hello.device.name, "MiConnectLite-Windows");
+        let hello = HelloRole::Initiator.build(did, "MILocalConnect-Windows", "A1B2");
+        assert_eq!(hello.device.name, "MILocalConnect-Windows");
         assert_eq!(
             hello.device.device_type,
             u64::from(mc_proto::platform::lyra_device_type())
         );
         let parsed = Hello::parse(&hello.to_bytes()).expect("round trip");
-        assert_eq!(parsed.device.name, "MiConnectLite-Windows");
+        assert_eq!(parsed.device.name, "MILocalConnect-Windows");
         assert_eq!(parsed.device.device_type, hello.device.device_type);
         if cfg!(windows) {
             assert_eq!(hello.device.device_type, 14, "compatible computer type");
@@ -476,21 +476,21 @@ mod tests {
             };
             let hello = HelloRole::Initiator.build_for_bundle(
                 did,
-                "MiConnectLite-Windows",
+                "MILocalConnect-Windows",
                 "A1B2",
                 Some(&bundle),
             );
             assert_eq!(hello.device.device_type, u64::from(device_type));
             let reply = HelloRole::Responder.build_for_bundle(
                 did,
-                "MiConnectLite-Windows",
+                "MILocalConnect-Windows",
                 "A1B2",
                 Some(&bundle),
             );
             assert_eq!(reply.device.device_type, u64::from(device_type));
         }
         let anonymous =
-            HelloRole::Initiator.build_for_bundle(did, "MiConnectLite-Windows", "0000", None);
+            HelloRole::Initiator.build_for_bundle(did, "MILocalConnect-Windows", "0000", None);
         assert_eq!(
             anonymous.device.device_type,
             u64::from(mc_proto::platform::lyra_device_type())
@@ -501,13 +501,13 @@ mod tests {
     fn txt_advert_carries_the_caller_name() {
         let did = DidShort::parse("0F1E2D3C").expect("literal did");
         let advert = ComputerAdvert::with_account(did, [0xA1, 0xB2], "ignored", 60_562);
-        let record = computer_record(&advert, did, "MiConnectLite-Windows");
+        let record = computer_record(&advert, did, "MILocalConnect-Windows");
         let encoded = record.appdata_base64.expect("appdata");
         let raw = base64::engine::general_purpose::STANDARD
             .decode(encoded)
             .expect("base64");
         let parsed = ComputerAdvert::parse(&raw).expect("advert");
-        assert_eq!(parsed.name, "MiConnectLite-Windows");
+        assert_eq!(parsed.name, "MILocalConnect-Windows");
         assert_eq!(
             parsed.device_type,
             mc_proto::platform::lyra_device_type(),

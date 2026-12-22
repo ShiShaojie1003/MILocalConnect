@@ -202,7 +202,7 @@ impl Render for DropShelfView {
             .w(px(CONTENT_W))
             .child(ui::brand_logo("shelf-logo", 24.0))
             .child(div().flex_1().child(text(
-                "MiConnectLite 快传",
+                "MILocalConnect 快传",
                 14.0,
                 FontWeight::SEMIBOLD,
                 argb(p.text),

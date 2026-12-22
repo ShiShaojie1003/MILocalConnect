@@ -9,7 +9,7 @@
 //! fallback) live in `mc-daemon::platform`.
 
 /// Neutral fallback name used when no caller-supplied device name is available.
-pub const FALLBACK_DEVICE_NAME: &str = "MiConnectLite";
+pub const FALLBACK_DEVICE_NAME: &str = "MILocalConnect";
 
 /// `lyraDeviceType` reported to peers in mDNS adverts, Hello, and `00150323`
 /// same-account `SyncFrame` / `ReplySyncFrame` device info.
@@ -111,7 +111,7 @@ mod tests {
             assert_eq!(os_name(), "Linux");
             assert_eq!(model_name(), "Linux PC");
         }
-        assert_eq!(FALLBACK_DEVICE_NAME, "MiConnectLite");
+        assert_eq!(FALLBACK_DEVICE_NAME, "MILocalConnect");
     }
 
     #[test]

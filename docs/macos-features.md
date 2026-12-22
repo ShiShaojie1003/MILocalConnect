@@ -1,6 +1,6 @@
 # macOS 客户端功能清单对照表（v0.2.1）
 
-本文档汇总 `MiConnectLite.app`（v0.2.1）在 macOS 端当前已实现的功能、交互入口、底层模块归属、系统权限要求与验证状态。Windows 客户端的功能、构建与平台差异见 [Windows 客户端](windows-port.md)。
+本文档汇总 `MILocalConnect.app`（v0.2.1）在 macOS 端当前已实现的功能、交互入口、底层模块归属、系统权限要求与验证状态。Windows 客户端的功能、构建与平台差异见 [Windows 客户端](windows-port.md)。
 
 > **架构与运行前提**
 > - **纯原生轻量实现**：核心协议与跨平台业务规则由 Rust 实现（`mc-*` workspace + `mc-ffi` 静态库），macOS 端仅使用 SwiftUI / AppKit 负责界面、系统 API 与硬件解码，不依赖 Electron 或官方「小米互联服务.app」，手机端无需安装任何第三方伴侣 App。
@@ -69,7 +69,7 @@
 
 | 功能项 | 界面入口 / 触发方式 | Rust 核心 | macOS 端实现 | 权限 / 前提 | 当前状态与说明 |
 | --- | --- | --- | --- | --- | --- |
-| 妙享桌面主屏投屏 | 「互传 → 设备卡片 → 妙享桌面」 | `mc-mirror`、`mc-daemon::native_mirror`、`mc-ffi` | `MiConnectMirror`、`MirrorWindowController`、`MirrorVideoRenderer` | 同小米账号 | **真机实测**：原生 H.264/HEVC VideoToolbox 硬件解码、横竖屏自适应缩放无黑边、支持多台手机独立进程隔离 |
+| 妙享桌面主屏投屏 | 「互传 → 设备卡片 → 妙享桌面」 | `mc-mirror`、`mc-daemon::native_mirror`、`mc-ffi` | `MILocalConnectMirror`、`MirrorWindowController`、`MirrorVideoRenderer` | 同小米账号 | **真机实测**：原生 H.264/HEVC VideoToolbox 硬件解码、横竖屏自适应缩放无黑边、支持多台手机独立进程隔离 |
 | 独立应用窗口 | 「互传 → 独立窗口」；投屏工具栏应用菜单；点击手机通知 | `mc-core::mirror`、`mc-daemon::native_mirror::subscreen`、`query_recent` | `RecentAppsView`、`MirrorWindowController`、`MirrorAppDisplayPreference` | 同小米账号 | **真机实测（`2144×1440` / `3040×2032` / `3840×2560` 已在 Xiaomi 16 实测；4096 档位与跨会话恢复待现场复测）**：拉取手机最近应用图标/名称或手动输入包名，支持拖拽边缘自由调整窗口宽高；底栏「显示密度」按钮及 `⌘- / ⌘+ / ⌘0` 走 `ProtoScreenAction::Resize` 切换四档 16px 对齐分辨率（「省电标准 2× / 均衡平板 3× / 高清平板 3.6×（默认）/ 超紧凑 4×」），自动记住上次选择并在下次打开独立应用时恢复 |
 | 跨端文件拖拽 | 文件/图片拖入妙享桌面或独立应用窗口；手机端长按拖出到 Mac | `mc-mirror::wire`（`ProtoDrag`）、`mc-proto::channel`（`StreamEvent`/`StreamData`）、`mc-daemon::native_mirror`、`native_send`、`receive_probe` | `MirrorDragSupport`、`MirrorWindowController` | 同小米账号、同一局域网、电脑类型（`device_type=14`） | **真机实测（Xiaomi 15，拖入 QQ 聊天框发送成功）+ 本地 UDP 环回测试**：拖入按坐标投放并经 `com.xiaomi.mirror:synergy` 二级通道流式传文件（多文件及纯文本兜底）；手机拖出经 `NSFilePromiseProvider` 异步落盘（真机拖出待现场验收）。不绘制窗口高亮边框，不显示“已投放”成功提示，提示条不改变窗口宽度 |
 | 应用接力 | 「互传 → 应用接力」或投屏工具栏菜单 | `mc-daemon::native_mirror::subscreen` | `MirrorWindowController` | 同小米账号 | **真机实测**：将手机当前前台应用无缝移至 Mac 独立窗口，默认隐藏主屏、可随时点击「查看投屏」显示主屏 |
@@ -103,7 +103,7 @@
 | 本机广播名称与后台服务启停 | 面板顶栏「启动/停止」；「设置 → 本机广播名称」 | `mc_service_start` / `stop` | `AppModel` / `PopoverRootView` | 无 | **已实现**：可自定义本机广播名称并即时重启服务，用于广播与本机展示名称（如投屏虚拟屏标题）；**不影响**手机互传卡片上由 `device_type` 映射的「我的 MacBook」，见 [设备名称、图标与设备类型](mishare-device-identity.md) |
 | 登录时自动启动 | 「设置 → 登录时自动启动」 | — | `SMAppService.mainApp` | 需以 `.app` 打包运行 | **已实现**：自动检测系统设置审批状态并提供跳转链接 |
 | GitHub Release 更新检查 | 自动每 7 天检查；「设置 → 关于 → 检查更新」 | — | `UpdateChecker`、`AppMetadata` | 联网（GitHub API） | **单测通过**：支持语义化版本比较、新版本通知与一键跳转下载页 |
-| 运行日志收集与快捷查看 | 面板底栏「日志」按钮 | Rust stdout/stderr | `AppMain.redirectLogsIfBundled` / `AppModel.openLogFile` | 无 | **已实现**：输出至 `~/Library/Logs/mcl/miconnectlite.log`（超 2MB 自动轮转截断），一键在访达定位 |
+| 运行日志收集与快捷查看 | 面板底栏「日志」按钮 | Rust stdout/stderr | `AppMain.redirectLogsIfBundled` / `AppModel.openLogFile` | 无 | **已实现**：输出至 `~/Library/Logs/mcl/milocalconnect.log`（超 2MB 自动轮转截断），一键在访达定位 |
 | CLI 工具（`mcl`） | 终端执行 `mcl` | `mc-daemon`（`native-serve` / `native-send` / `native-clipboard` / `native-mirror` / `camera-probe` / `login` / `cert-enroll`） | — | 无 | **真机实测**：完整无界面命令行入口，与 macOS 应用共用同一套 Rust 核心 |
 
 ---
@@ -119,7 +119,7 @@
 | `~/.config/mcl/peers.json` | 普通 | 已发现历史设备缓存（供弱多播环境单播回退探测） |
 | `~/.config/mcl/notification-apps.json` | 普通 | 用户可自由编辑的手机锁屏通知订阅名单与短信验证码开关 |
 | `~/MiConnect/` | 普通 | 默认文件接收目录（可在设置中修改） |
-| `~/Library/Logs/mcl/miconnectlite.log` | 普通 | `MiConnectLite.app` 与 `MiConnectMirror` 统一运行日志 |
+| `~/Library/Logs/mcl/milocalconnect.log` | 普通 | `MILocalConnect.app` 与 `MILocalConnectMirror` 统一运行日志 |
 
 ---
 

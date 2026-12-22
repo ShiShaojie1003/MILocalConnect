@@ -378,7 +378,7 @@ pub fn probe_peers_batch(
         return (Vec::new(), Vec::new());
     }
     let name = if device_name.trim().is_empty() {
-        "MiConnectLite"
+        "MILocalConnect"
     } else {
         device_name.trim()
     };
@@ -3381,15 +3381,15 @@ mod tests {
     #[test]
     fn trusted_device_info_reports_platform_model_os_and_caller_name() {
         let bundle = test_identity_bundle();
-        let bytes = encode_trusted_device_info("MiConnectLite-Windows", &bundle, false);
+        let bytes = encode_trusted_device_info("MILocalConnect-Windows", &bundle, false);
         let fields = mc_proto::pb::decode(&bytes).expect("decode device info");
         assert_eq!(
             mc_proto::pb::text(&fields, 1).as_deref(),
-            Some("MiConnectLite-Windows")
+            Some("MILocalConnect-Windows")
         );
         assert_eq!(
             mc_proto::pb::text(&fields, 37).as_deref(),
-            Some("MiConnectLite-Windows")
+            Some("MILocalConnect-Windows")
         );
         let model_20 = mc_proto::pb::text(&fields, 20).unwrap_or_default();
         let model_24 = mc_proto::pb::text(&fields, 24).unwrap_or_default();
@@ -3418,7 +3418,8 @@ mod tests {
                     "field {field} leaked macOS: {text}"
                 );
             }
-            let frame = build_mesh_sync_frame_with_options("MiConnectLite-Windows", &bundle, false);
+            let frame =
+                build_mesh_sync_frame_with_options("MILocalConnect-Windows", &bundle, false);
             let frame_text = String::from_utf8_lossy(&frame);
             assert!(!frame_text.contains("MacBook"));
             assert!(!frame_text.contains("macOS"));

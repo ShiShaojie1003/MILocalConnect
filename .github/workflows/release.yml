@@ -1,4 +1,4 @@
-name: Release MiConnectLite
+name: Release MILocalConnect
 
 on:
   # Only version tags and manual runs build/release the full macOS + Windows
@@ -96,7 +96,7 @@ jobs:
         with:
           key: ${{ matrix.rust_target }}
 
-      - name: Build MiConnectLite.app (${{ matrix.arch }})
+      - name: Build MILocalConnect.app (${{ matrix.arch }})
         run: |
           ./scripts/build-macos-app.sh \
             --arch "${{ matrix.arch }}" \
@@ -104,28 +104,28 @@ jobs:
 
       - name: Verify bundle architecture, Bundle ID, and signature
         run: |
-          APP_BUNDLE="${{ github.workspace }}/target/macos/MiConnectLite.app"
+          APP_BUNDLE="${{ github.workspace }}/target/macos/MILocalConnect.app"
           codesign --verify --deep --strict "${APP_BUNDLE}"
-          ACTUAL_ARCH="$(lipo -archs "${APP_BUNDLE}/Contents/MacOS/MiConnectLite")"
+          ACTUAL_ARCH="$(lipo -archs "${APP_BUNDLE}/Contents/MacOS/MILocalConnect")"
           test "${ACTUAL_ARCH}" = "${{ matrix.arch }}"
           ACTUAL_ID="$(defaults read "${APP_BUNDLE}/Contents/Info.plist" CFBundleIdentifier)"
-          test "${ACTUAL_ID}" = "com.cakeal.miconnectlite"
+          test "${ACTUAL_ID}" = "com.shishaojie1003.milocalconnect"
           ACTUAL_VER="$(defaults read "${APP_BUNDLE}/Contents/Info.plist" CFBundleShortVersionString)"
           test "${ACTUAL_VER}" = "${{ steps.meta.outputs.version }}"
 
       - name: Package release archive (${{ matrix.arch }})
         run: |
           mkdir -p dist
-          ZIP_NAME="MiConnectLite-${{ steps.meta.outputs.version }}-macos-${{ matrix.arch }}.zip"
+          ZIP_NAME="MILocalConnect-${{ steps.meta.outputs.version }}-macos-${{ matrix.arch }}.zip"
           ditto -c -k --sequesterRsrc --keepParent \
-            target/macos/MiConnectLite.app \
+            target/macos/MILocalConnect.app \
             "dist/${ZIP_NAME}"
           (cd dist && shasum -a 256 "${ZIP_NAME}" > "${ZIP_NAME}.sha256")
 
       - name: Upload build artifact (${{ matrix.arch }})
         uses: actions/upload-artifact@v4
         with:
-          name: MiConnectLite-macos-${{ matrix.arch }}
+          name: MILocalConnect-macos-${{ matrix.arch }}
           path: dist/*
 
   build-windows:
@@ -185,12 +185,12 @@ jobs:
       - name: Verify and package Windows build
         shell: pwsh
         run: |
-          $exe = Join-Path $env:CARGO_TARGET_DIR "release\MiConnectLite.exe"
+          $exe = Join-Path $env:CARGO_TARGET_DIR "release\MILocalConnect.exe"
           if (-not (Test-Path -LiteralPath $exe)) { throw "missing built exe: $exe" }
           $info = Get-Item -LiteralPath $exe
           if ($info.Length -lt 1MB) { throw "unexpectedly small exe: $($info.Length) bytes" }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $zipName = "MiConnectLite-${{ steps.meta.outputs.version }}-windows-x86_64.zip"
+          $zipName = "MILocalConnect-${{ steps.meta.outputs.version }}-windows-x86_64.zip"
           $zipPath = Join-Path "dist" $zipName
           Compress-Archive -Path $exe -DestinationPath $zipPath -Force
           $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -204,7 +204,7 @@ jobs:
         continue-on-error: true
         shell: pwsh
         run: |
-          $exe = Join-Path $env:CARGO_TARGET_DIR "release\MiConnectLite.exe"
+          $exe = Join-Path $env:CARGO_TARGET_DIR "release\MILocalConnect.exe"
           $shots = Join-Path $env:RUNNER_TEMP "mcl-shots"
           $proc = Start-Process -FilePath $exe -ArgumentList @("--screenshot", $shots) -PassThru
           $peak = 0L
@@ -226,7 +226,7 @@ jobs:
       - name: Upload Windows build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MiConnectLite-windows-x86_64
+          name: MILocalConnect-windows-x86_64
           path: dist/*
 
   release:
@@ -257,13 +257,13 @@ jobs:
         uses: taiki-e/create-gh-release-action@v1
         with:
           changelog: CHANGELOG.md
-          title: MiConnectLite ${{ github.ref_name }}
+          title: MILocalConnect ${{ github.ref_name }}
 
       - name: Upload release assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release upload "${GITHUB_REF_NAME}" \
-            artifacts/MiConnectLite-*.zip \
+            artifacts/MILocalConnect-*.zip \
             artifacts/SHA256SUMS.txt \
             --clobber

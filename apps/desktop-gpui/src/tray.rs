@@ -44,7 +44,7 @@ static MAIN_PID: OnceLock<u32> = OnceLock::new();
 static PANEL_HWND: AtomicIsize = AtomicIsize::new(0);
 
 /// Window title of the GPUI panel window.
-const PANEL_TITLE: &str = "MiConnectLite";
+const PANEL_TITLE: &str = "MILocalConnect";
 /// Base message id for tray callback events.
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 /// Internal watcher hook used to exercise the shelf in diagnostics.
@@ -65,7 +65,7 @@ const CMD_SHELF: usize = 3;
 const CMD_QUIT: usize = 2;
 
 /// Window title of the compact drag-and-drop send shelf.
-pub const SHELF_TITLE: &str = "MiConnectLite 快传";
+pub const SHELF_TITLE: &str = "MILocalConnect 快传";
 
 /// Whether the global file-drag hook may pop the floating quick-send shelf.
 static DROP_SHELF_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -487,7 +487,7 @@ fn tray_thread(icon_path: PathBuf) {
         .unwrap_or_default();
 
         let mut tips = [0_u16; 128];
-        for (slot, unit) in tips.iter_mut().zip("MiConnectLite".encode_utf16()) {
+        for (slot, unit) in tips.iter_mut().zip("MILocalConnect".encode_utf16()) {
             *slot = unit;
         }
         let mut nid = NOTIFYICONDATAW {
@@ -667,7 +667,7 @@ pub fn take_toast_activations() -> Vec<ToastActivation> {
 pub enum NotificationPermission {
     /// Notifications are enabled and allowed to show banners.
     Enabled,
-    /// Disabled specifically for MiConnectLite in Windows Settings.
+    /// Disabled specifically for MILocalConnect in Windows Settings.
     DisabledForApp,
     /// Disabled globally by the user (or Focus Assist / Do Not Disturb).
     DisabledForUser,
@@ -683,7 +683,7 @@ impl NotificationPermission {
     pub const fn warning(self) -> Option<&'static str> {
         match self {
             Self::Enabled | Self::Unknown => None,
-            Self::DisabledForApp => Some("Windows 设置中已关闭 MiConnectLite 的通知横幅权限"),
+            Self::DisabledForApp => Some("Windows 设置中已关闭 MILocalConnect 的通知横幅权限"),
             Self::DisabledForUser => Some("系统全局通知已关闭，无法弹出通知横幅"),
             Self::DisabledByPolicy => Some("系统组策略已禁用应用通知横幅"),
         }
@@ -750,7 +750,7 @@ pub fn register_app_identity() {
             data.extend_from_slice(&[0, 0]);
             let _ = RegSetValueExW(key, name, None, REG_SZ, Some(&data));
         };
-        write(w!("DisplayName"), "MiConnectLite");
+        write(w!("DisplayName"), "MILocalConnect");
         if let Ok(exe) = std::env::current_exe() {
             write(w!("IconUri"), &exe.to_string_lossy());
         }
@@ -1259,7 +1259,7 @@ unsafe extern "system" fn enumerate_panel(hwnd: HWND, _lparam: LPARAM) -> BOOL {
 fn write_icon_file() -> Result<PathBuf, String> {
     const ICON: &[u8] = include_bytes!("../assets/icon.ico");
     let base = std::env::var_os("APPDATA").map_or_else(|| PathBuf::from("."), PathBuf::from);
-    let dir = base.join("MiConnectLite");
+    let dir = base.join("MILocalConnect");
     std::fs::create_dir_all(&dir).map_err(|error| format!("无法创建数据目录：{error}"))?;
     let path = dir.join("icon.ico");
     std::fs::write(&path, ICON).map_err(|error| format!("无法写入图标：{error}"))?;

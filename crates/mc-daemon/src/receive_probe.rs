@@ -4594,7 +4594,7 @@ impl MirrorPrimaryBridge {
         let mut trust_state = TrustRuntimeState::new(identity.to_text(), user_id);
         trust_state.rsa_pub_pkcs1 = rsa_pub_pkcs1;
         trust_state.touch_id_available = touch_id_available;
-        let drag_staging_dir = std::env::temp_dir().join("mi-connect-lite-drag");
+        let drag_staging_dir = std::env::temp_dir().join("milocalconnect-drag");
         Ok(Self {
             socket,
             session,
@@ -6518,7 +6518,7 @@ mod tests {
             let options = ReceiveOptions {
                 template: None,
                 identity: mac_did,
-                name: "MiConnectLite Mac",
+                name: "MILocalConnect Mac",
                 phone: None,
                 port: 0,
                 duration: Some(Duration::from_secs(15)),

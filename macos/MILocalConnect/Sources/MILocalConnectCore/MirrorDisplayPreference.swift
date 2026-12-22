@@ -67,7 +67,7 @@ public struct MirrorAppViewport: Equatable, Decodable, Sendable {
 }
 
 /// Persisted display scale preference for standalone application windows.
-/// Shared by `MiConnectLite` and `MiConnectMirror` within the same app bundle domain.
+/// Shared by `MILocalConnect` and `MILocalConnectMirror` within the same app bundle domain.
 public enum MirrorAppDisplayPreference {
     static let key = "mcl.mirrorAppDisplayScale"
 
