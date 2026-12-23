@@ -390,6 +390,7 @@ pub struct MirrorView {
     /// Whether the missing-HEVC warning bar has been dismissed for this window.
     hevc_warning_dismissed: bool,
     /// Last overlay geometry passed to `SetWindowPos`, avoiding per-frame churn.
+    #[allow(clippy::type_complexity)]
     last_overlay_rect: Rc<Cell<Option<(isize, i32, i32, u32, u32)>>>,
     /// Last overlay visibility passed to `ShowWindow`, avoiding per-frame churn.
     last_overlay_visible: Rc<Cell<Option<(isize, bool)>>>,

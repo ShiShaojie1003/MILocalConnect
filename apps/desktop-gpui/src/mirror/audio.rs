@@ -138,6 +138,7 @@ pub fn scale_pcm_s16le(pcm: &mut [u8], volume: f32) {
 
 /// Converts interleaved IEEE f32 PCM bytes to interleaved S16LE PCM bytes with soft limiting.
 #[must_use]
+#[allow(dead_code)]
 pub fn float32_to_s16le(floats: &[u8]) -> Vec<u8> {
     mc_mirror::audio::scale_and_limit_f32_to_s16le(floats, 1.0)
 }

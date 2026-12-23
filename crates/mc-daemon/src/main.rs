@@ -1,4 +1,4 @@
-//! `mcl` — the MILocalConnect command line entry point.
+//! `mcl` — the `MILocalConnect` command line entry point.
 //!
 //! This binary is the only executable in the workspace. Milestone M0 gives it
 //! just enough surface to prove the crates link and to make the crate split
