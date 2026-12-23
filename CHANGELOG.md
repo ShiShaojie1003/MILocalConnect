@@ -6,7 +6,23 @@ MILocalConnect（原 MiConnectLite）的版本变更记录。格式参考 [Keep 
 
 > 项目已更名为 MILocalConnect，仓库迁移至 [ShiShaojie1003/MILocalConnect](https://github.com/ShiShaojie1003/MILocalConnect)。以下 0.2.1 及更早版本的发布说明、资产文件与下载链接保留原样，指向历史仓库 [CakeAL/mi-connect-lite](https://github.com/CakeAL/mi-connect-lite)。
 
-## [Unreleased]
+## [0.3.0] - 2026-12-23
+
+### Added
+
+- **LocalSend v2 兼容（Windows）**：新增纯 Rust `mc-localsend` 协议 crate 并接入 GPUI 客户端，支持 UDP 组播发现、同端口 TLS/HTTP 嗅探、自签证书 SHA-256 指纹固定，以及文件发送队列、接收前确认、临时文件校验与原子落盘。发现的 LocalSend 设备会出现在「设备雷达」与附近设备列表中，可与小米互传设备并存；也可输入 `IP:端口` 手动探测。
+- **Windows 界面按新设计重构**：顶部标题栏 + 228px 侧栏（概览 / 设备雷达 / 文件传输 / 剪贴板 / 通知 / 妙享桌面 / 手机相机 / 设置）与圆角内容卡片；新增概览页、设备雷达画布、文件传输队列与接收请求页；设置拆分为常规 / 协议 / 账号 / 诊断 / 接收与悬浮岛 / 关于六个子页，并新增 LocalSend 协议开关与状态展示。
+
+### Changed
+
+- Windows 面板的导航、页面卡片与滚动布局改按新设计稿的尺寸与配色（浅色 `#f3f3f3` / 白色卡片，深色 `#202020` / `#292929`，强调色 `#0067c0` / `#60cdff`）；原有小米互传、剪贴板、通知、投屏与相机能力保留并迁入新布局。
+
+### 下载
+
+- macOS 14+（Apple Silicon，arm64）：[MILocalConnect-0.3.0-macos-arm64.zip](https://github.com/ShiShaojie1003/MILocalConnect/releases/download/v0.3.0/MILocalConnect-0.3.0-macos-arm64.zip)
+- macOS 14+（Intel，x86_64）：[MILocalConnect-0.3.0-macos-x86_64.zip](https://github.com/ShiShaojie1003/MILocalConnect/releases/download/v0.3.0/MILocalConnect-0.3.0-macos-x86_64.zip)
+- Windows 11（x86_64）：[MILocalConnect-0.3.0-windows-x86_64.zip](https://github.com/ShiShaojie1003/MILocalConnect/releases/download/v0.3.0/MILocalConnect-0.3.0-windows-x86_64.zip)
+- 校验文件：[SHA256SUMS.txt](https://github.com/ShiShaojie1003/MILocalConnect/releases/download/v0.3.0/SHA256SUMS.txt)
 
 ## [0.2.1] - 2026-12-17
 
