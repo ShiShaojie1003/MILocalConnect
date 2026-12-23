@@ -50,6 +50,9 @@ crates/
   mc-transport/     UDP/KCP 可靠传输、分片重组（frg 递减）、保活 v5 应答
   mc-express/       ExpressChannel 多连接 AES-GCM TCP 实时数据面（ExpressDataServer / ExpressDataClient）
   mc-clipboard/     dist_clipboard BroadcastCodec / MimeMapper 与零 unsafe macOS 剪贴板桥接
+  mc-localsend/     LocalSend v2 协议：UDP 224.0.0.167:53317 发现、HTTPS 自签证书与
+                    指纹钉扎、/api/localsend/v2/{info,register,prepare-upload,upload,cancel}、
+                    接收会话与发送任务（仅由 GPUI 壳的 src/localsend.rs 运行时宿主驱动）
   mc-ble/           FC66 蓝牙广播解析，扫描由平台提供
   mc-core/          跨平台业务规则与设备管理
   mc-mirror/        投屏协议与媒体解封装
@@ -94,6 +97,11 @@ tools/
 6. **设备类型与手机互传卡片展示（`device_type` = `lyraDeviceType`）**
    - 当前 macOS 与 Windows 都通过 `mc_proto::platform::lyra_device_type()` 上报 `14`（`TYPE_COMPUTER`）；Windows 的 hardware/model/OS 字段仍为 Windows。通知同步是例外：接收通知的 Mesh 帧使用 `TYPE_PAD (2)` + `NotificationTrans`，投屏/相机打开前暂停同账号 Mesh、关闭媒体窗口后恢复。
    - 手机同账号卡片标题是 `Resources.getString(global_my, getDeviceModelName(device))`，**不是**广播名/nickname；「设置 → 本机广播名称」改不了它，也没有可自由填写名称或自定义图标的协议字段。`14` 会被手机映射为 `ic_device_mac` /「我的 MacBook」；`21`（OtherPc）曾试验并已回退，原因与证据边界见 [小米互传设备卡片：名称、图标与设备类型](docs/mishare-device-identity.md)。
+7. **LocalSend v2（`mc-localsend`）**
+   - 组播发现地址 `224.0.0.167:53317`，HTTP API 为 `/api/localsend/v2/{info,register,prepare-upload,upload,cancel}`；同端口按首字节 `0x16` 区分 TLS 与明文 HTTP。
+   - 服务端默认启用 HTTPS（自签证书），设备指纹为证书 SHA-256 大写十六进制并用于发送端钉扎；**不得静默降级 HTTPS**。设备信息通过 `/info` 校验；文件接收须逐次确认（`SessionState::Pending` → `accept`/`decline`），先写临时文件、校验完整大小后再原子发布，拒绝目录穿越与非法文件名。
+   - GPUI 壳的 `src/localsend.rs` 是唯一运行时宿主：`Runtime::start/stop/refresh/probe/accept/decline/send/cancel` 驱动 `LocalSendService` 事件，Loop 中 `poll_localsend` 将 `LocalSendEvent` 映射到 `Runtime::peers/tasks/sessions` 与传输历史；设备雷达（`render_share`）合并展示 `小米互传` 与 `LocalSend` 设备，筛选键 `All/Xiaomi/LocalSend`，LocalSend 设备只能收发文件。
+   - 协议开关位于「设置 → 协议」（`settings.localsend`），与小米互传服务独立启停；接收目录复用主接收目录（`Settings::inbox_dir()`），LocalSend 数据与证书位于设置目录旁的 `localsend/`。
 
 ---
 

@@ -11,6 +11,7 @@
 | 账号、扫码登录、云端证书 | `mc-identity` 的登录、轮询、超时与证书注册/注销 | Swift 展示二维码、发起登录流程 | GPUI 展示二维码、进程内驱动登录 |
 | 协议与认证 | `mc-proto`、`mc-identity`、`mc-transport` | 系统权限与密钥存储 | Win32/WinRT 系统能力 |
 | 文件互传 | `mc-daemon`、`mc-express` 收发、校验、进度；`native_send::expand_send_paths` 递归展开与元数据过滤 | 文件选择、拖放、访达定位、通知 | 文件选择、拖放、资源管理器定位、Toast |
+| LocalSend v2 兼容 | `mc-localsend`：组播发现、HTTPS 自签证书与指纹钉扎、`/api/localsend/v2/*` 收发、会话与任务状态机 | 未接入外壳 | `src/localsend.rs` 运行时宿主；设备雷达、发送队列与接收确认 UI |
 | mDNS 发现 | `mc-discovery`、`mc-proto::discovery` 广播/浏览/解析 | 本地网络权限 | 网络权限、Windows 防火墙 |
 | BLE 辅助发现 | `mc-ble` 解析 `FC66` 线索与候选规则 | CoreBluetooth 扫描 | WinRT `BluetoothLEAdvertisementWatcher` 扫描 |
 | 设备合并与缓存 | `mc-core::peers`、`mc-daemon::native_send::probe_peers_batch`；`peers.json` 读写 | 上报扫描结果、设备 Pin 与列表交互 | 同左，直接调用 Rust API |
@@ -32,6 +33,7 @@
 - **剪贴板**：连接策略与退避已下沉到 `mc-core::clipboard`；内容敏感过滤仍有两份实现（Rust 后端与 Swift `AppModel`），待按 [重构现状](refactoring-plan.md) 合并。当前共享编解码支持内联短文本；超长文本与图片的按需拉取尚未完善。
 - **媒体**：共享 Rust 负责 TS 解封装、协议与视口/裁切/输入映射。macOS 保留 VideoToolbox/Core Audio 与 Swift 参数集解析；Windows 主投屏已经使用 GPU 零拷贝直出，手机相机预览仍经 `RenderImage` CPU 回读。Windows 解码器内的 HEVC 参数集颜色解析与 macOS `MirrorVideoParser` 的 AVCC 组装尚未统一到共享 crate。
 - **更新检查**：macOS 与 Windows 各自实现响应映射、版本比较与提醒状态，行为尚存在差异；计划下沉为 `mc-core::update`，尚未实施。
+- **LocalSend**：`mc-localsend` 为平台无关的纯 Rust 实现（发现、HTTP/HTTPS 服务端与发送端、事件模型），当前仅由 Windows GPUI 壳的 `src/localsend.rs` 驱动并展示；macOS 客户端尚未接入 UI。接收前逐次确认、拒绝目录穿越/非法文件名、临时文件校验后原子发布，默认 HTTPS 且不静默降级。
 
 ## 设备身份
 
