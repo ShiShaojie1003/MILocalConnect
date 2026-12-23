@@ -19,8 +19,6 @@ MILocalConnect（原 MiConnectLite）的版本变更记录。格式参考 [Keep 
 
 ### 下载
 
-- macOS 14+（Apple Silicon，arm64）：[MILocalConnect-0.3.0-macos-arm64.zip](https://github.com/ShiShaojie1003/MILocalConnect/releases/download/v0.3.0/MILocalConnect-0.3.0-macos-arm64.zip)
-- macOS 14+（Intel，x86_64）：[MILocalConnect-0.3.0-macos-x86_64.zip](https://github.com/ShiShaojie1003/MILocalConnect/releases/download/v0.3.0/MILocalConnect-0.3.0-macos-x86_64.zip)
 - Windows 11（x86_64）：[MILocalConnect-0.3.0-windows-x86_64.zip](https://github.com/ShiShaojie1003/MILocalConnect/releases/download/v0.3.0/MILocalConnect-0.3.0-windows-x86_64.zip)
 - 校验文件：[SHA256SUMS.txt](https://github.com/ShiShaojie1003/MILocalConnect/releases/download/v0.3.0/SHA256SUMS.txt)
 

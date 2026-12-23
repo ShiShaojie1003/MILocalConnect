@@ -1,24 +1,15 @@
 name: Release MILocalConnect
 
-# Runs on v* tags (and manual workflow_dispatch); macOS arm64 + Intel and
-# Windows x86_64 artifacts are published as a GitHub Release from CHANGELOG.md.
+# Runs on v* tags (and manual workflow_dispatch); the Windows x86_64 artifact
+# is published as a GitHub Release from CHANGELOG.md.
 on:
-  # Only version tags and manual runs build/release the full macOS + Windows
-  # matrix; ordinary pushes and pull requests do not trigger these checks.
+  # Version tags and manual runs publish the Windows build; ordinary pushes
+  # and pull requests do not trigger this workflow.
   push:
     tags:
       - "v*"
   workflow_dispatch:
     inputs:
-      platform:
-        description: "Build platform"
-        required: true
-        default: "all"
-        type: choice
-        options:
-          - all
-          - windows
-          - macos
       version:
         description: "Release version (e.g. 0.3.0)"
         required: false
@@ -35,104 +26,8 @@ permissions:
 jobs:
   # Tag builds only: formatting, lint, unit/integration tests and Swift tests
   # run in the separate CI workflow so a release is not held up by that suite.
-  build:
-    name: Build macOS (${{ matrix.arch }})
-    if: github.event_name != 'workflow_dispatch' || inputs.platform != 'windows'
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            runner: xcode-27
-            macos_major: 27
-            rust_target: aarch64-apple-darwin
-          - arch: x86_64
-            runner: macos-26-intel
-            macos_major: 26
-            rust_target: x86_64-apple-darwin
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Verify macOS and SDK versions
-        run: |
-          host_version="$(sw_vers -productVersion)"
-          sdk_version="$(xcrun --sdk macosx --show-sdk-version)"
-          echo "macOS ${host_version}, SDK ${sdk_version}, $(uname -m)"
-          test "$(uname -m)" = "${{ matrix.arch }}"
-          test "${host_version%%.*}" = "${{ matrix.macos_major }}"
-          test "${sdk_version%%.*}" = "${{ matrix.macos_major }}"
-
-      - name: Resolve version
-        id: meta
-        shell: bash
-        run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            RAW_VERSION="${GITHUB_REF_NAME}"
-          else
-            RAW_VERSION="${{ inputs.version || '0.3.0' }}"
-          fi
-          VERSION="${RAW_VERSION#v}"
-          VERSION="${VERSION#V}"
-          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
-
-      - name: Verify version matches manifests
-        run: |
-          expected="${{ steps.meta.outputs.version }}"
-          workspace="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)"
-          app="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' apps/desktop-gpui/Cargo.toml | head -n 1)"
-          echo "release=${expected}, workspace=${workspace}, desktop-gpui=${app}"
-          test -n "${expected}"
-          test "${workspace}" = "${expected}"
-          test "${app}" = "${expected}"
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.rust_target }}
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.rust_target }}
-
-      - name: Build MILocalConnect.app (${{ matrix.arch }})
-        run: |
-          ./scripts/build-macos-app.sh \
-            --arch "${{ matrix.arch }}" \
-            --version "${{ steps.meta.outputs.version }}"
-
-      - name: Verify bundle architecture, Bundle ID, and signature
-        run: |
-          APP_BUNDLE="${{ github.workspace }}/target/macos/MILocalConnect.app"
-          codesign --verify --deep --strict "${APP_BUNDLE}"
-          ACTUAL_ARCH="$(lipo -archs "${APP_BUNDLE}/Contents/MacOS/MILocalConnect")"
-          test "${ACTUAL_ARCH}" = "${{ matrix.arch }}"
-          ACTUAL_ID="$(defaults read "${APP_BUNDLE}/Contents/Info.plist" CFBundleIdentifier)"
-          test "${ACTUAL_ID}" = "com.shishaojie1003.milocalconnect"
-          ACTUAL_VER="$(defaults read "${APP_BUNDLE}/Contents/Info.plist" CFBundleShortVersionString)"
-          test "${ACTUAL_VER}" = "${{ steps.meta.outputs.version }}"
-
-      - name: Package release archive (${{ matrix.arch }})
-        run: |
-          mkdir -p dist
-          ZIP_NAME="MILocalConnect-${{ steps.meta.outputs.version }}-macos-${{ matrix.arch }}.zip"
-          ditto -c -k --sequesterRsrc --keepParent \
-            target/macos/MILocalConnect.app \
-            "dist/${ZIP_NAME}"
-          (cd dist && shasum -a 256 "${ZIP_NAME}" > "${ZIP_NAME}.sha256")
-
-      - name: Upload build artifact (${{ matrix.arch }})
-        uses: actions/upload-artifact@v4
-        with:
-          name: MILocalConnect-macos-${{ matrix.arch }}
-          path: dist/*
-
   build-windows:
     name: Build Windows (x86_64)
-    if: github.event_name != 'workflow_dispatch' || inputs.platform != 'macos'
     runs-on: windows-latest
     env:
       # Keep C-toolchain artifacts on an ASCII path; the app workspace and
@@ -233,7 +128,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [build, build-windows]
+    needs: [build-windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
 
