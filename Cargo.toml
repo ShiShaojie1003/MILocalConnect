@@ -8,6 +8,7 @@ members = [
     "crates/mc-express",
     "crates/mc-clipboard",
     "crates/mc-ble",
+    "crates/mc-localsend",
     "crates/mc-core",
     "crates/mc-mirror",
     "crates/mc-daemon",
@@ -43,6 +44,9 @@ rand = "0.10"
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1"
+rustls-pemfile = "2"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
 hkdf = "0.13"
 hmac = "0.13"
 x25519-dalek = "3"
