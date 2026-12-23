@@ -15,6 +15,7 @@ mod ble;
 mod camera;
 mod drop_shelf;
 mod input;
+mod localsend;
 mod logger;
 mod login;
 mod mirror;
@@ -182,9 +183,8 @@ fn main() {
     gpui_platform::application()
         .with_assets(Icons)
         .run(|cx: &mut App| {
-            // Create the panel already at its resting place (bottom-right of the
-            // work area) so the very first show does not jump across the screen.
-            let (panel_x, panel_y) = tray::panel_origin_dips().unwrap_or((200.0, 200.0));
+            // Create the full workspace within the current desktop work area.
+            let (panel_x, panel_y) = (120.0, 120.0);
             let bounds = Bounds::new(
                 point(px(panel_x), px(panel_y)),
                 size(px(ui::PANEL_W), px(ui::PANEL_H)),
@@ -192,10 +192,10 @@ fn main() {
             let panel = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(360.), px(520.))),
-                    is_resizable: false,
+                    window_min_size: Some(size(px(900.), px(600.))),
+                    is_resizable: true,
                     show: false,
-                    kind: WindowKind::PopUp,
+                    kind: WindowKind::Normal,
                     // The panel fades in over the desktop, so the window must
                     // not clear to opaque white before the first painted frame.
                     window_background: WindowBackgroundAppearance::Transparent,

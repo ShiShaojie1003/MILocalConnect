@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     Animation, AnimationExt, AppContext, Context, Entity, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, Styled, Window, div, ease_out_quint, px,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    ease_out_quint, px,
 };
 
 use mc_clipboard::pasteboard::{Pasteboard, SystemPasteboard};
@@ -19,6 +20,7 @@ use mc_core::clipboard::{
     ConnectionAttempt, ConnectionDemand, ServiceLinkState, should_auto_connect,
 };
 use mc_core::mirror::{AppDisplayScale, AppViewport, initial_app_viewport};
+use mc_localsend::LocalSendEvent;
 
 use crate::input::{TextInput, TextInputEvent};
 use crate::login::{self, LoginEvent, QrMatrix};
@@ -56,9 +58,20 @@ const CLOSE_SLIDE: f32 = 8.0;
 enum Tab {
     /// Discovery, sending and the transfer history.
     Share,
+    /// Overview dashboard.
+    Overview,
+    /// Dedicated file-transfer queue.
+    Transfers,
     /// Cross-device clipboard.
     Clipboard,
-    /// Xiaomi account management.
+    /// Xiaomi notification forwarding.
+    Notifications,
+    /// Xiaomi desktop sharing.
+    Desktop,
+    /// Xiaomi phone camera.
+    Camera,
+    /// Xiaomi account management (kept as an alias for the Settings sub-page).
+    #[allow(dead_code)]
     Account,
     /// Advertised name, inbox directory and behaviour switches.
     Settings,
@@ -68,9 +81,13 @@ impl Tab {
     /// The tab at a strip index (out of range wraps to Share).
     const fn from_index(index: u8) -> Self {
         match index {
-            1 => Self::Clipboard,
-            2 => Self::Account,
-            3 => Self::Settings,
+            0 => Self::Overview,
+            2 => Self::Transfers,
+            3 => Self::Clipboard,
+            4 => Self::Notifications,
+            5 => Self::Desktop,
+            6 => Self::Camera,
+            7 => Self::Settings,
             _ => Self::Share,
         }
     }
@@ -78,10 +95,14 @@ impl Tab {
     /// Index into the tab strip.
     const fn index(self) -> u8 {
         match self {
-            Self::Share => 0,
-            Self::Clipboard => 1,
-            Self::Account => 2,
-            Self::Settings => 3,
+            Self::Overview => 0,
+            Self::Share => 1,
+            Self::Transfers => 2,
+            Self::Clipboard => 3,
+            Self::Notifications => 4,
+            Self::Desktop => 5,
+            Self::Camera => 6,
+            Self::Account | Self::Settings => 7,
         }
     }
 }
@@ -129,6 +150,141 @@ const CLIPBOARD_LOG_LIMIT: usize = 50;
 
 /// A nearby phone the user can send to.
 type Peer = crate::service::Discovered;
+
+/// A row in the unified radar, retaining protocol identity and capabilities.
+#[derive(Debug, Clone)]
+enum RadarPeer {
+    /// Xiaomi's Lyra/KCP peer.
+    Xiaomi(Peer),
+    /// LocalSend v2 peer discovered over multicast or manual probe.
+    LocalSend(crate::localsend::Peer),
+}
+
+impl RadarPeer {
+    /// Stable selection key; protocol-prefixed so equal names never merge.
+    fn id(&self) -> String {
+        match self {
+            Self::Xiaomi(peer) => format!("mi:{}", peer.did),
+            Self::LocalSend(peer) => peer.id(),
+        }
+    }
+
+    /// Display name advertised by the device.
+    fn name(&self) -> &str {
+        match self {
+            Self::Xiaomi(peer) => &peer.name,
+            Self::LocalSend(peer) => peer.name(),
+        }
+    }
+
+    /// Protocol caption shown under the name.
+    fn protocol(&self) -> &'static str {
+        match self {
+            Self::Xiaomi(_) => "小米互传",
+            Self::LocalSend(peer) => peer.protocol_label(),
+        }
+    }
+
+    /// Endpoint or account caption shown in the list.
+    fn caption(&self) -> String {
+        match self {
+            Self::Xiaomi(peer) => format!("{}:{}", peer.ip, peer.port),
+            Self::LocalSend(peer) => peer.detail(),
+        }
+    }
+
+    /// Whether the peer has not been refreshed recently.
+    fn offline(&self) -> bool {
+        match self {
+            Self::Xiaomi(_) => false,
+            Self::LocalSend(peer) => peer.offline(),
+        }
+    }
+}
+
+/// Protocol filter of the radar page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RadarFilter {
+    /// Both Xiaomi and LocalSend devices.
+    All,
+    /// Xiaomi Lyra/KCP devices only.
+    Xiaomi,
+    /// LocalSend v2 devices only.
+    LocalSend,
+}
+
+impl RadarFilter {
+    /// Label shown on the filter button.
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部协议",
+            Self::Xiaomi => "仅小米互传",
+            Self::LocalSend => "仅 LocalSend",
+        }
+    }
+
+    /// Short selector suffix used by the headless tests.
+    fn key(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Xiaomi => "xiaomi",
+            Self::LocalSend => "localsend",
+        }
+    }
+}
+
+/// Sub-page of the Settings section, switched inside the same window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsSection {
+    /// Theme, startup and panel behaviour.
+    General,
+    /// Xiaomi service, LocalSend and device name.
+    Protocol,
+    /// Xiaomi account and trusted devices.
+    Account,
+    /// Network diagnostics, logs and decoder checks.
+    Diagnostics,
+    /// Receive directory, confirmation and floating shelf.
+    Receive,
+    /// Version, update check and links.
+    About,
+}
+
+impl SettingsSection {
+    /// All sub-pages in navigation order.
+    const ALL: [Self; 6] = [
+        Self::General,
+        Self::Protocol,
+        Self::Account,
+        Self::Diagnostics,
+        Self::Receive,
+        Self::About,
+    ];
+
+    /// Label shown on the sub-page tab.
+    const fn label(self) -> &'static str {
+        match self {
+            Self::General => "常规",
+            Self::Protocol => "协议",
+            Self::Account => "账号",
+            Self::Diagnostics => "诊断",
+            Self::Receive => "接收与悬浮岛",
+            Self::About => "关于",
+        }
+    }
+
+    /// Selector suffix used by the headless tests.
+    const fn key(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Protocol => "protocol",
+            Self::Account => "account",
+            Self::Diagnostics => "diagnostics",
+            Self::Receive => "receive",
+            Self::About => "about",
+        }
+    }
+}
 
 /// Receiver state as the panel shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -461,6 +617,14 @@ pub struct RootView {
     clipboard_logs: Vec<ClipboardLog>,
     /// Peers seen since the receiver started.
     peers: Vec<Peer>,
+    /// LocalSend v2 protocol runtime: discovery, receiver and sender.
+    localsend: crate::localsend::Runtime,
+    /// Selected radar row id (`mi:<did>` or `ls:<key>`).
+    radar_selected: Option<String>,
+    /// Active protocol filter on the radar page.
+    radar_filter: RadarFilter,
+    /// Active sub-page of the Settings tab.
+    settings_section: SettingsSection,
     /// DID the receiver is advertising, when running.
     did: String,
     /// Account hash the receiver advertises with, when signed in.
@@ -617,6 +781,9 @@ impl RootView {
         if autostart {
             view.start_service();
         }
+        if view.settings.localsend {
+            view.start_localsend();
+        }
         crate::tray::set_drop_shelf_enabled(view.settings.drop_shelf_enabled);
         if SERVICE_ENABLED.load(Ordering::SeqCst) {
             view.notif_permission = crate::tray::check_notification_permission();
@@ -648,13 +815,9 @@ impl RootView {
             // grace period first: dragging a file from Explorer deactivates
             // the panel on mouse-down, and that drag should still be able to
             // drop into the open panel. Never hide under our own file dialog.
-            if this.revealed
-                && !this.closing
-                && this.settings.hide_panel_on_blur
-                && !NATIVE_DIALOG_ACTIVE.load(Ordering::SeqCst)
-            {
-                this.auto_close_at = Some(Instant::now() + Duration::from_millis(320));
-            }
+            // The main window now behaves like a normal workspace and remains
+            // open while the user switches to Explorer or another app.
+            this.auto_close_at = None;
         })
         .detach();
         view
@@ -757,6 +920,10 @@ impl RootView {
             transfers: Vec::new(),
             clipboard_logs: Vec::new(),
             peers: Vec::new(),
+            localsend: crate::localsend::Runtime::default(),
+            radar_selected: None,
+            radar_filter: RadarFilter::All,
+            settings_section: SettingsSection::General,
             did: String::new(),
             account_hash: String::new(),
             picked: Vec::new(),
@@ -951,9 +1118,7 @@ impl RootView {
                         return;
                     }
                     if crate::tray::take_show_request() {
-                        // Position and size the window *before* it becomes
-                        // visible: showing it first paints one frame at the
-                        // creation position and then jumps (a visible flicker).
+                        // Position and size the window before revealing it.
                         crate::tray::position_panel_near(crate::tray::take_click_point());
                         crate::tray::show_panel_via_existing();
                         view.reveal();
@@ -964,7 +1129,10 @@ impl RootView {
                         changed = true;
                     }
                     if crate::tray::take_hide_request() {
-                        view.request_close(cx);
+                        view.auto_close_at = None;
+                        crate::tray::hide_panel();
+                        view.revealed = false;
+                        changed = true;
                     }
                     if crate::tray::take_wake_request() {
                         view.handle_system_wake();
@@ -1020,19 +1188,6 @@ impl RootView {
                         view.kept_panel_for_drag = false;
                         if view.revealed && !view.closing {
                             crate::tray::activate_panel_window();
-                        }
-                    }
-                    if view
-                        .auto_close_at
-                        .is_some_and(|deadline| Instant::now() >= deadline)
-                    {
-                        view.auto_close_at = None;
-                        if view.revealed
-                            && !view.closing
-                            && !view.panel_was_active
-                            && !NATIVE_DIALOG_ACTIVE.load(Ordering::SeqCst)
-                        {
-                            view.request_close(cx);
                         }
                     }
                     if view
@@ -1184,6 +1339,10 @@ impl RootView {
             format!("本机广播名称已改为「{trimmed}」，正在重启服务…"),
         ));
         self.restart_service();
+        if self.localsend.is_running() {
+            self.localsend.stop();
+            self.start_localsend();
+        }
         cx.notify();
     }
 
@@ -1194,15 +1353,282 @@ impl RootView {
             return;
         }
         self.manual_probe_connect_mesh = connect_mesh;
-        if !self.service.is_running() {
-            self.banner = Some(Banner::error("请先启动接收服务后再手动连接地址"));
+        let mut probed = false;
+        if self.localsend.is_running() && self.localsend.probe(&trimmed) {
+            self.push_log(LogEntry::info(format!(
+                "正在探测 LocalSend 地址 {trimmed}…"
+            )));
+            probed = true;
+        }
+        if self.service.is_running() && self.service.probe_manual(trimmed.clone()) {
+            self.push_log(LogEntry::info(format!("正在探测地址 {trimmed}…")));
+            probed = true;
+        }
+        if !probed {
+            self.banner = Some(Banner::error(
+                "请先启动小米接收服务或 LocalSend 协议后再手动探测地址",
+            ));
+        }
+        cx.notify();
+    }
+
+    /// Directory holding the LocalSend identity and temporary uploads.
+    fn localsend_data_dir() -> std::path::PathBuf {
+        Settings::path()
+            .parent()
+            .map_or_else(std::env::temp_dir, |dir| dir.join("localsend"))
+    }
+
+    /// Starts the LocalSend receiver and multicast discovery if not running.
+    fn start_localsend(&mut self) -> bool {
+        if self.localsend.is_running() {
+            return true;
+        }
+        match self.localsend.start(
+            &self.settings.device_name,
+            self.settings.inbox_dir(),
+            Self::localsend_data_dir(),
+        ) {
+            Ok(port) => {
+                self.push_log(LogEntry::success(format!(
+                    "LocalSend 协议已启动，HTTPS 端口 {port}"
+                )));
+                true
+            }
+            Err(error) => {
+                self.localsend.error = Some(error.clone());
+                self.push_log(LogEntry::error(format!("LocalSend 启动失败：{error}")));
+                self.banner = Some(Banner::error(format!("LocalSend 启动失败：{error}")));
+                false
+            }
+        }
+    }
+
+    /// Stops the LocalSend receiver and discovery workers.
+    fn stop_localsend(&mut self) {
+        if self.localsend.is_running() {
+            self.localsend.stop();
+            self.push_log(LogEntry::warn("LocalSend 协议已停止"));
+        }
+        if self
+            .radar_selected
+            .as_deref()
+            .is_some_and(|id| id.starts_with("ls:"))
+        {
+            self.radar_selected = None;
+        }
+    }
+
+    /// Toggles the LocalSend protocol switch and persists the choice.
+    fn toggle_localsend(&mut self, cx: &mut Context<Self>) {
+        self.settings.localsend = !self.settings.localsend;
+        if self.settings.localsend {
+            self.start_localsend();
+        } else {
+            self.stop_localsend();
+            self.localsend.error = None;
+        }
+        self.settings.save();
+        cx.notify();
+    }
+
+    /// Switches the visible tab, remembering where the indicator slides from.
+    fn switch_tab(&mut self, next: Tab, cx: &mut Context<Self>) {
+        if next != self.tab {
+            self.tab_previous = self.tab;
+            self.tab = next;
+            self.tab_epoch = self.tab_epoch.wrapping_add(1);
+        }
+        cx.notify();
+    }
+
+    /// Sends the currently picked files to a discovered LocalSend device.
+    fn send_to_local(&mut self, peer: crate::localsend::Peer, cx: &mut Context<Self>) {
+        if self.picked.is_empty() {
+            self.banner = Some(Banner::error("请先选择要发送的文件，再点击发送"));
             cx.notify();
             return;
         }
-        if self.service.probe_manual(trimmed.clone()) {
-            self.push_log(LogEntry::info(format!("正在探测地址 {trimmed}…")));
+        if !self.localsend.is_running() {
+            self.banner = Some(Banner::error(
+                "LocalSend 协议未启用，请先在设置 → 协议中开启",
+            ));
+            cx.notify();
+            return;
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let paths = self.picked.clone();
+        let count = paths.len();
+        let name = peer.name().to_owned();
+        let target = mc_localsend::sender::SendTarget {
+            ip: peer.device.ip.clone(),
+            port: peer.device.port,
+            protocol: peer.device.protocol.clone(),
+            fingerprint: (!peer.device.info.fingerprint.is_empty())
+                .then(|| peer.device.info.fingerprint.clone()),
+        };
+        if let Some(task_id) = self
+            .localsend
+            .send(peer.id(), name.clone(), target, paths, stamp)
+        {
+            self.push_log(LogEntry::info(format!(
+                "开始通过 LocalSend 向 {name} 发送 {count} 项（{task_id}）"
+            )));
+        } else {
+            let message = "无法启动 LocalSend 发送任务".to_owned();
+            self.localsend.note_peer_error(&peer.id(), message.clone());
+            self.banner = Some(Banner::error(message));
         }
         cx.notify();
+    }
+
+    /// Drains LocalSend events, updates shell state and returns whether
+    /// anything changed.
+    fn poll_localsend(&mut self) -> bool {
+        let events = self.localsend.drain();
+        if events.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for event in events {
+            self.localsend.apply(&event);
+            changed = true;
+            match event {
+                LocalSendEvent::Discovered(device) => {
+                    self.push_log(LogEntry::info(format!(
+                        "发现 LocalSend 设备：{}（{}:{}）",
+                        device.info.alias, device.ip, device.port
+                    )));
+                }
+                LocalSendEvent::Incoming(session) => {
+                    let count = session.files.len();
+                    self.push_log(LogEntry::info(format!(
+                        "收到来自 {} 的 LocalSend 传输请求（{count} 个文件），等待确认",
+                        session.sender.alias
+                    )));
+                    self.banner = Some(Banner::transient(
+                        "收到文件传输请求",
+                        format!(
+                            "{} 想要发送 {count} 个文件，请到「文件传输」页接受或拒绝",
+                            session.sender.alias
+                        ),
+                    ));
+                }
+                LocalSendEvent::ReceiveUpdate(_) => {}
+                LocalSendEvent::ReceiveDone(session) => {
+                    for file in &session.files {
+                        let Some(saved_path) = &file.saved_path else {
+                            continue;
+                        };
+                        let name = file
+                            .saved_name
+                            .clone()
+                            .unwrap_or_else(|| file.file_name.clone());
+                        self.transfers.insert(
+                            0,
+                            Transfer {
+                                direction: Direction::Inbound,
+                                name: name.clone(),
+                                size: format_bytes(file.size),
+                                peer: Some(format!("{} · LocalSend", session.sender.alias)),
+                                path: Some(std::path::PathBuf::from(saved_path)),
+                            },
+                        );
+                        let _ = name;
+                    }
+                    self.transfers.truncate(50);
+                    self.push_log(LogEntry::success(format!(
+                        "已通过 LocalSend 接收来自 {} 的 {} 个文件",
+                        session.sender.alias,
+                        session.files.len()
+                    )));
+                    self.banner = Some(Banner::transient(
+                        "已接收文件",
+                        format!(
+                            "{} 发来的 {} 个文件已保存到接收目录",
+                            session.sender.alias,
+                            session.files.len()
+                        ),
+                    ));
+                    crate::tray::notify(
+                        "已接收文件",
+                        &format!("LocalSend · {}", session.sender.alias),
+                    );
+                }
+                LocalSendEvent::ReceiveRemoved(_) => {}
+                LocalSendEvent::SendUpdate { .. } => {}
+                LocalSendEvent::SendFinished {
+                    task_id,
+                    snapshot,
+                    local_paths,
+                } => {
+                    let target_name = self
+                        .localsend
+                        .tasks
+                        .iter()
+                        .find(|task| task.id == task_id)
+                        .map_or_else(
+                            || "LocalSend 设备".to_owned(),
+                            |task| task.target_name.clone(),
+                        );
+                    let completed = snapshot.phase == "completed";
+                    if completed {
+                        let size = format_bytes(snapshot.sent_bytes);
+                        let label = local_paths
+                            .first()
+                            .and_then(|path| path.file_name())
+                            .map_or_else(
+                                || target_name.clone(),
+                                |name| name.to_string_lossy().into_owned(),
+                            );
+                        self.transfers.insert(
+                            0,
+                            Transfer {
+                                direction: Direction::Outbound,
+                                name: label,
+                                size,
+                                peer: Some(format!("{target_name} · LocalSend")),
+                                path: local_paths.first().cloned(),
+                            },
+                        );
+                        self.transfers.truncate(50);
+                        self.push_log(LogEntry::success(format!(
+                            "LocalSend 已发送到 {target_name}（{}）",
+                            snapshot.files.len()
+                        )));
+                        self.banner = Some(Banner::transient(
+                            "发送完成",
+                            format!("已通过 LocalSend 发送到 {target_name}"),
+                        ));
+                    } else if snapshot.phase == "cancelled" {
+                        self.push_log(LogEntry::warn(format!(
+                            "已取消发送到 {target_name} 的 LocalSend 传输"
+                        )));
+                    } else {
+                        let error = snapshot
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| "传输失败".to_owned());
+                        self.push_log(LogEntry::error(format!(
+                            "LocalSend 发送到 {target_name} 失败：{error}"
+                        )));
+                        self.banner =
+                            Some(Banner::error(format!("发送到 {target_name} 失败：{error}")));
+                    }
+                }
+                LocalSendEvent::Log { level, message } => {
+                    let entry = match level {
+                        "error" => LogEntry::error(message),
+                        "warn" => LogEntry::warn(message),
+                        _ => LogEntry::info(message),
+                    };
+                    self.push_log(entry);
+                }
+            }
+        }
+        changed
     }
 
     /// Evaluates `mc_core::clipboard::should_auto_connect` and initiates mesh connection when due.
@@ -2294,6 +2720,9 @@ impl RootView {
     /// Folds pending worker events into the view; returns whether it changed.
     fn poll(&mut self) -> bool {
         let mut changed = false;
+        if self.poll_localsend() {
+            changed = true;
+        }
         if self.banner.as_ref().is_some_and(Banner::expired) {
             self.banner = None;
             changed = true;
@@ -2314,6 +2743,7 @@ impl RootView {
                             "接收目录已保存，但未能热更新运行中的接收服务，请重启服务",
                         ));
                     }
+                    self.localsend.set_inbox_dir(std::path::PathBuf::from(&dir));
                     self.push_log(LogEntry::success(format!("接收目录已改为 {dir}")));
                     changed = true;
                 }
@@ -3155,7 +3585,12 @@ impl RootView {
                 cx.notify();
             }
         });
-        let on_close = cx.listener(|this, _, _window, cx| this.request_close(cx));
+        let on_close = cx.listener(|this, _, _window, cx| {
+            crate::tray::hide_panel();
+            this.revealed = false;
+            this.auto_close_at = None;
+            cx.notify();
+        });
         ui::titlebar(
             &status,
             running,
@@ -3283,210 +3718,655 @@ impl RootView {
         Self::animate_reveal(root, reveal)
     }
 
-    /// The header card shared by every tab: brand, status, DID and start/stop.
+    /// Page header: design title/subtitle on the left and protocol status +
+    /// the start/stop action on the right.
     fn render_header(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let (title, subtitle) = match self.tab {
+            Tab::Overview => ("概览", "让设备自然连接"),
+            Tab::Share => ("设备雷达", "选择附近设备"),
+            Tab::Transfers => ("文件传输", "发送、接收与历史记录"),
+            Tab::Clipboard => ("剪贴板", "仅小米互传 · 同步历史"),
+            Tab::Notifications => ("通知", "手机通知与应用订阅"),
+            Tab::Desktop => ("妙享桌面", "连接手机与独立应用"),
+            Tab::Camera => ("手机相机", "按需启动相机预览"),
+            Tab::Account => ("账号", "小米账号与可信设备"),
+            Tab::Settings => ("设置", "常规 / 协议 / 接收 / 悬浮岛 / 账号 / 关于"),
+        };
         let running = self.status != Status::Stopped;
-        let detail = match self.status {
-            Status::Running(port) => {
-                let account = if self.account_hash.is_empty() || self.account_hash == "0000" {
-                    "未登录".to_owned()
-                } else {
-                    format!("账号 {}", self.account_hash.to_uppercase())
-                };
-                let did = if self.did.is_empty() {
-                    "—".to_owned()
-                } else {
-                    self.did.clone()
-                };
-                format!("DID {did} · 端口 {port} · {account}")
-            }
-            Status::Stopped => "接收服务未运行".to_owned(),
+        let (label, variant) = if running {
+            ("停止", ui::ButtonVariant::Critical)
+        } else {
+            ("启动", ui::ButtonVariant::Accent)
         };
         let on_action = cx.listener(|this, _, _window, cx| {
             this.toggle_service();
             cx.notify();
         });
-        ui::status_header(
-            &self.settings.device_name,
-            self.online(),
-            &detail,
-            running,
+        let pill = |on: bool, text: &'static str, p: &ui::Palette| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(argb(if on {
+                    p.success
+                } else {
+                    p.text_tertiary
+                })))
+                .child(
+                    div()
+                        .text_size(px(ui::CAPTION.size))
+                        .line_height(px(ui::CAPTION.line))
+                        .text_color(argb(p.muted()))
+                        .child(text),
+                )
+                .into_any_element()
+        };
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .child(ui::page_heading(title, subtitle, p))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(pill(running, "小米互传", p))
+                    .child(pill(self.localsend.is_running(), "LocalSend", p))
+                    .child(ui::button("header-action", label, variant, p, on_action)),
+            )
+            .into_any_element()
+    }
+
+    /// Tab: 概览 — service status, quick entry points and recent activity.
+    fn render_overview(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let xiaomi_online = self.peers.len();
+        let local_online = self
+            .localsend
+            .peers
+            .iter()
+            .filter(|peer| !peer.offline())
+            .count();
+        let recent = self.transfers.first().map_or_else(
+            || "还没有传输记录".to_owned(),
+            |transfer| {
+                let state = match transfer.direction {
+                    Direction::Inbound => "已接收",
+                    Direction::Outbound => "已发送",
+                };
+                format!("{} · {state} · {}", transfer.name, transfer.size)
+            },
+        );
+        let service = format!(
+            "小米互传{} · 剪贴板同步{} · 通知同步{} · LocalSend{}",
+            if self.status == Status::Stopped {
+                "未运行"
+            } else {
+                "运行中"
+            },
+            if self.settings.clipboard {
+                "开启"
+            } else {
+                "关闭"
+            },
+            if self.settings.notification_sync {
+                "开启"
+            } else {
+                "关闭"
+            },
+            if self.localsend.is_running() {
+                "开启"
+            } else {
+                "关闭"
+            },
+        );
+        let cards = vec![
+            self.overview_card(
+                "overview-devices",
+                "附近设备",
+                &format!("{xiaomi_online} 台小米设备 · {local_online} 台 LocalSend 设备"),
+                Some(Tab::Share),
+                p,
+                cx,
+            ),
+            self.overview_card(
+                "overview-send",
+                "快速发送",
+                &format!("已选 {} 个文件 · 前往设备雷达选择目标", self.picked.len()),
+                Some(Tab::Share),
+                p,
+                cx,
+            ),
+            self.overview_card(
+                "overview-recent",
+                "最近传输",
+                &recent,
+                Some(Tab::Transfers),
+                p,
+                cx,
+            ),
+            self.overview_card(
+                "overview-service",
+                "设备服务",
+                &service,
+                Some(Tab::Settings),
+                p,
+                cx,
+            ),
+        ];
+        self.scroll_page(
+            "overview-scroll",
+            vec![div().h(px(4.)).into_any_element()]
+                .into_iter()
+                .chain(cards)
+                .collect(),
+            None,
             p,
-            on_action,
+            cx,
         )
     }
 
-    /// Tab: 互传 — nearby devices, sending, transfer history.
+    /// One clickable overview card linking to another page.
+    fn overview_card(
+        &self,
+        id: &str,
+        title: &str,
+        subtitle: &str,
+        target: Option<Tab>,
+        p: &ui::Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let title = title.to_owned();
+        let subtitle = subtitle.to_owned();
+        let id = id.to_owned();
+        ui::lite_card(
+            &id,
+            &title,
+            &subtitle,
+            p,
+            cx.listener(move |this, _, _, cx| {
+                if let Some(tab) = target {
+                    this.switch_tab(tab, cx);
+                }
+            }),
+        )
+    }
+
+    /// Shared transfer history list used by the radar and transfers pages.
+    fn transfer_history(
+        &self,
+        empty_detail: &str,
+        p: &ui::Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        if self.transfers.is_empty() {
+            return ui::empty_state(
+                "empty-transfers",
+                ui::Icon::History,
+                "还没有传输记录",
+                empty_detail,
+                p,
+            );
+        }
+        let rows: Vec<_> = self
+            .transfers
+            .iter()
+            .enumerate()
+            .map(|(index, transfer)| {
+                let inbound = transfer.direction == Direction::Inbound;
+                let detail = match (&transfer.peer, inbound) {
+                    (Some(peer), true) => format!("来自 {peer} · {}", transfer.size),
+                    (Some(peer), false) => format!("已发送至 {peer} · {}", transfer.size),
+                    (None, true) => format!("已接收 · {}", transfer.size),
+                    (None, false) => format!("已发送 · {}", transfer.size),
+                };
+                // Inbound files live in the inbox; outbound rows reveal the
+                // local source item (never a remote path).
+                let reveal_target = transfer.path.clone();
+                let reveal = match (inbound, reveal_target) {
+                    (_, Some(path)) => Some(Box::new(cx.listener(move |this, _, _window, _cx| {
+                        let fallback = this.settings.inbox_dir();
+                        crate::tray::reveal_in_explorer(&path, &fallback);
+                    })) as ui::ClickHandler),
+                    (true, None) => Some(Box::new(cx.listener(|this, _, _window, _cx| {
+                        this.open_inbox();
+                    })) as ui::ClickHandler),
+                    (false, None) => None,
+                };
+                ui::transfer_row(
+                    inbound,
+                    &transfer.name,
+                    &detail,
+                    &index.to_string(),
+                    reveal,
+                    p,
+                )
+            })
+            .collect();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .children(rows)
+            .into_any_element()
+    }
+
+    /// Tab: 设备雷达 — nearby Xiaomi and LocalSend devices, sending and recent transfers.
     fn render_share(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let open_inbox = cx.listener(|this, _, _window, cx| {
+        let open_inbox = cx.listener(|this, _, _window, _cx| {
             this.open_inbox();
-            let _ = cx;
         });
         let refresh = cx.listener(|this, _, _window, cx| {
-            // One discovery round per click; `discovering` clears when the
-            // result arrives so the list can show a busy state.
-            if this.discovering || !this.service.discover_strict() {
-                return;
+            let mut any = false;
+            if this.service.is_running() && !this.discovering && this.service.discover_strict() {
+                this.strict_peer_refresh = true;
+                this.discovering = true;
+                any = true;
             }
-            this.strict_peer_refresh = true;
-            this.discovering = true;
+            if this.localsend.refresh() {
+                any = true;
+            }
+            if !any {
+                this.banner = Some(Banner::error(
+                    "请先启动小米接收服务或 LocalSend 协议，再刷新设备",
+                ));
+            } else if this.localsend.is_running() {
+                this.push_log(LogEntry::info("正在广播查找附近的 LocalSend / 小米设备…"));
+            }
             cx.notify();
         });
         let pick_files = cx.listener(|this, _, _window, cx| {
             this.pick_files();
             let _ = cx;
         });
+        let pick_folders = cx.listener(|this, _, _window, _cx| {
+            this.pick_folders();
+        });
         let clear_picked = cx.listener(|this, _, _window, cx| {
             this.picked.clear();
+            cx.notify();
+        });
+        let probe_manual = cx.listener(|this, _, _window, cx| {
+            let addr = this.manual_addr_input.read(cx).text().to_owned();
+            this.probe_manual_addr(addr, false, cx);
+        });
+        let select = cx.listener(|this, id: &SharedString, _window, cx| {
+            this.radar_selected = Some(id.to_string());
             cx.notify();
         });
 
         let has_files = !self.picked.is_empty();
         let busy = self.service.is_busy();
 
-        let peer_list: gpui::AnyElement = if self.peers.is_empty() {
-            if self.discovering {
-                ui::empty_state(
-                    "empty-peers",
-                    ui::Icon::Phone,
-                    "正在查找附近的小米设备…",
-                    "请确认手机与本机连接同一个 Wi‑Fi",
-                    p,
+        let all_peers: Vec<RadarPeer> = self
+            .peers
+            .iter()
+            .cloned()
+            .map(RadarPeer::Xiaomi)
+            .chain(
+                self.localsend
+                    .peers
+                    .iter()
+                    .cloned()
+                    .map(RadarPeer::LocalSend),
+            )
+            .collect();
+        let visible: Vec<RadarPeer> = all_peers
+            .into_iter()
+            .filter(|peer| {
+                matches!(
+                    (self.radar_filter, peer),
+                    (RadarFilter::All, _)
+                        | (RadarFilter::Xiaomi, RadarPeer::Xiaomi(_))
+                        | (RadarFilter::LocalSend, RadarPeer::LocalSend(_))
                 )
-            } else {
-                ui::empty_state(
-                    "empty-peers",
-                    ui::Icon::Phone,
-                    "未发现附近的小米设备",
-                    "请确保手机与本机在同一 Wi‑Fi 下且已亮屏，在手机上打开「小米互传」后点击「刷新」",
-                    p,
-                )
-            }
+            })
+            .collect();
+        let ids: Vec<String> = visible.iter().map(RadarPeer::id).collect();
+        let captions: Vec<String> = visible.iter().map(RadarPeer::caption).collect();
+        let nodes: Vec<ui::RadarNode<'_>> = visible
+            .iter()
+            .enumerate()
+            .map(|(index, peer)| ui::RadarNode {
+                id: &ids[index],
+                name: peer.name(),
+                protocol: peer.protocol(),
+                caption: &captions[index],
+                selected: self.radar_selected.as_deref() == Some(ids[index].as_str()),
+                offline: peer.offline(),
+            })
+            .collect();
+        let radar = ui::radar_panel(
+            &nodes,
+            &self.settings.device_name,
+            p,
+            move |id, window, cx| select(&id, window, cx),
+        );
+
+        let mut items: Vec<gpui::AnyElement> = vec![radar];
+
+        // Filter buttons (one per protocol) and the refresh action.
+        let mut filter_row: Vec<gpui::AnyElement> = Vec::new();
+        for filter in [
+            RadarFilter::All,
+            RadarFilter::Xiaomi,
+            RadarFilter::LocalSend,
+        ] {
+            let active = self.radar_filter == filter;
+            filter_row.push(ui::button(
+                SharedString::from(format!("radar-filter-{}", filter.key())),
+                filter.label(),
+                if active {
+                    ui::ButtonVariant::Accent
+                } else {
+                    ui::ButtonVariant::Standard
+                },
+                p,
+                cx.listener(move |this, _, _, cx| {
+                    this.radar_filter = filter;
+                    cx.notify();
+                }),
+            ));
+        }
+        let localsend_status = if self.localsend.is_running() {
+            format!(
+                "LocalSend 运行中 · HTTPS 端口 {}",
+                self.localsend
+                    .port
+                    .unwrap_or(mc_localsend::protocol::DEFAULT_PORT)
+            )
+        } else if self.settings.localsend {
+            "LocalSend 未启动".to_owned()
         } else {
-            let cards: Vec<_> = self
+            "LocalSend 已关闭".to_owned()
+        };
+        filter_row.push(div().flex_1().into_any_element());
+        filter_row.push(
+            div()
+                .text_size(px(ui::CAPTION.size))
+                .line_height(px(ui::CAPTION.line))
+                .text_color(argb(p.muted()))
+                .child(localsend_status)
+                .into_any_element(),
+        );
+        filter_row.push(ui::button(
+            "radar-refresh",
+            if self.discovering {
+                "正在刷新…"
+            } else {
+                "刷新"
+            },
+            ui::ButtonVariant::Standard,
+            p,
+            refresh,
+        ));
+        items.push(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .children(filter_row)
+                .into_any_element(),
+        );
+
+        // Selected LocalSend device: the send action for the staged files.
+        if let Some(peer) = self
+            .radar_selected
+            .as_deref()
+            .and_then(|id| self.localsend.peers.iter().find(|peer| peer.id() == id))
+        {
+            let send_peer = peer.clone();
+            let title = format!("已选择 {}", peer.name());
+            let detail = format!(
+                "{} · {} · 仅支持文件发送（不支持投屏或剪贴板）",
+                peer.protocol_label(),
+                peer.address()
+            );
+            items.push(
+                div()
+                    .debug_selector(|| "localsend-selected".into())
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .p(px(16.))
+                    .rounded(px(8.))
+                    .bg(argb(p.card_fill()))
+                    .border_1()
+                    .border_color(argb(p.accent))
+                    .child(ui::text_row(&title, &detail, p))
+                    .child(ui::button(
+                        "localsend-send-selected",
+                        if has_files && self.localsend.is_running() {
+                            "发送所选文件"
+                        } else if !self.localsend.is_running() {
+                            "LocalSend 未启动"
+                        } else {
+                            "先选择文件"
+                        },
+                        ui::ButtonVariant::Accent,
+                        p,
+                        cx.listener(move |this, _, _, cx| {
+                            this.send_to_local(send_peer.clone(), cx);
+                        }),
+                    ))
+                    .into_any_element(),
+            );
+        }
+
+        // LocalSend device rows (list alternative to the radar orbit).
+        if self.radar_filter != RadarFilter::Xiaomi {
+            let ls_peers: Vec<crate::localsend::Peer> = self
+                .localsend
                 .peers
                 .iter()
-                .map(|peer| {
-                    let target = peer.clone();
-                    let send = cx.listener(move |this, _, _window, cx| {
-                        this.send_to(target.clone(), cx);
-                    });
-                    let is_computer = peer.is_computer();
-                    let mirror_peer = peer.clone();
-                    let on_mirror = (!is_computer).then(|| {
-                        Box::new(cx.listener(move |this, _, _window, cx| {
-                            this.start_mirror(mirror_peer.clone(), false, cx);
-                        })) as ui::ClickHandler
-                    });
-                    let apps_peer = peer.clone();
-                    let on_independent_apps = (peer.same_account && !is_computer).then(|| {
-                        Box::new(cx.listener(move |this, _, _window, cx| {
-                            this.start_independent_app_picker(apps_peer.clone(), cx);
-                        })) as ui::ClickHandler
-                    });
-                    let relay_peer = peer.clone();
-                    let on_app_relay = (peer.same_account && !is_computer).then(|| {
-                        Box::new(cx.listener(move |this, _, _window, cx| {
-                            this.start_app_window(
-                                relay_peer.clone(),
-                                String::new(),
-                                String::new(),
-                                cx,
-                            );
-                        })) as ui::ClickHandler
-                    });
-                    let cam_peer = peer.clone();
-                    let on_camera = (peer.same_account && !is_computer).then(|| {
-                        Box::new(cx.listener(move |this, _, _window, cx| {
-                            this.start_camera(cam_peer.clone(), cx);
-                        })) as ui::ClickHandler
-                    });
-                    let pin_did = peer.did.clone();
-                    let on_pin = cx.listener(move |this, _, _window, cx| {
-                        this.toggle_pin_peer(pin_did.clone(), cx);
-                    });
-                    let pinned = self
-                        .settings
-                        .pinned_did
-                        .as_deref()
-                        .is_some_and(|p| p.eq_ignore_ascii_case(&peer.did));
-                    ui::peer_card(
-                        ui::PeerCardInfo {
-                            did: &peer.did,
-                            name: &peer.name,
-                            addr: &format!("{}:{}", peer.ip, peer.port),
-                            same_account: peer.same_account,
-                            is_computer,
-                            pinned,
-                            enabled: has_files && !busy,
-                            on_pin: Some(Box::new(on_pin) as ui::ClickHandler),
-                            on_mirror,
-                            on_independent_apps,
-                            on_app_relay,
-                            on_camera,
-                        },
-                        p,
-                        (
-                            &self.hover_flag_by(&peer.did),
-                            self.on_hover_by(&peer.did, cx),
-                        ),
-                        send,
-                    )
-                })
+                .filter(|peer| !peer.offline() || self.radar_filter == RadarFilter::LocalSend)
+                .cloned()
                 .collect();
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .children(cards)
-                .into_any_element()
-        };
-
-        let transfer_list: gpui::AnyElement = if self.transfers.is_empty() {
-            ui::empty_state(
-                "empty-transfers",
-                ui::Icon::History,
-                "还没有传输记录",
-                "手机发来的文件和本机发出的文件都会显示在这里",
-                p,
-            )
-        } else {
-            let rows: Vec<_> = self
-                .transfers
+            items.push(ui::section_header("LocalSend 设备", []));
+            if ls_peers.is_empty() {
+                items.push(
+                    div()
+                        .debug_selector(|| "localsend-empty".into())
+                        .text_size(px(ui::CAPTION.size))
+                        .line_height(px(ui::CAPTION.line))
+                        .text_color(argb(p.muted()))
+                        .child(if self.settings.localsend {
+                            "尚未发现 LocalSend 设备：点击「刷新」广播，或在下方输入 IP:端口 探测"
+                        } else {
+                            "LocalSend 协议已关闭，可在「设置 → 协议」中开启"
+                        })
+                        .into_any_element(),
+                );
+            }
+            let rows: Vec<gpui::AnyElement> = ls_peers
                 .iter()
                 .enumerate()
-                .map(|(index, t)| {
-                    let inbound = t.direction == Direction::Inbound;
-                    let detail = match &t.peer {
-                        Some(peer) => format!("已发送至 {peer} · {}", t.size),
-                        None => format!("已接收 · {}", t.size),
-                    };
-                    // Only a received file lives in the inbox, so only that
-                    // row gets the "show in Explorer" button — selecting the
-                    // exact file when its path is known.
-                    let reveal = inbound.then(|| {
-                        let target_path = t.path.clone();
-                        Box::new(cx.listener(move |this, _, _window, _cx| {
-                            let fallback = this.settings.inbox_dir();
-                            if let Some(path) = &target_path {
-                                crate::tray::reveal_in_explorer(path, &fallback);
-                            } else {
-                                this.open_inbox();
-                            }
-                        })) as ui::ClickHandler
-                    });
-                    // Keyed by position, not name: the same file can arrive twice.
-                    ui::transfer_row(inbound, &t.name, &detail, &index.to_string(), reveal, p)
+                .map(|(index, peer)| {
+                    let id = peer.id();
+                    let selected = self.radar_selected.as_deref() == Some(id.as_str());
+                    let send_peer = peer.clone();
+                    let detail = format!(
+                        "{} · {}{}",
+                        peer.protocol_label(),
+                        peer.detail(),
+                        if peer.offline() { " · 离线" } else { "" }
+                    );
+                    let name = peer.name().to_owned();
+                    let row_id = id.clone();
+                    div()
+                        .debug_selector(move || format!("localsend-row-{index}"))
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .px(px(14.))
+                        .py(px(10.))
+                        .rounded(px(8.))
+                        .bg(argb(if selected {
+                            p.bg_tertiary
+                        } else {
+                            p.card_fill()
+                        }))
+                        .border_1()
+                        .border_color(argb(if selected {
+                            p.accent
+                        } else {
+                            p.design_stroke()
+                        }))
+                        .child(ui::text_row(&name, &detail, p))
+                        .child(ui::button(
+                            SharedString::from(format!("localsend-send-{index}")),
+                            "发送",
+                            ui::ButtonVariant::Accent,
+                            p,
+                            cx.listener(move |this, _, _, cx| {
+                                this.radar_selected = Some(row_id.clone());
+                                this.send_to_local(send_peer.clone(), cx);
+                            }),
+                        ))
+                        .into_any_element()
                 })
                 .collect();
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .children(rows)
-                .into_any_element()
-        };
+            items.extend(rows);
+        }
 
+        // Xiaomi devices: full capability cards (send, mirror, apps, camera).
+        if self.radar_filter != RadarFilter::LocalSend {
+            items.push(ui::section_header("小米设备", []));
+            if self.peers.is_empty() {
+                if self.discovering {
+                    items.push(ui::empty_state(
+                        "empty-peers",
+                        ui::Icon::Phone,
+                        "正在查找附近的小米设备…",
+                        "请确认手机与本机连接同一个 Wi-Fi，并打开「小米互传」",
+                        p,
+                    ));
+                } else {
+                    items.push(ui::empty_state(
+                        "empty-peers",
+                        ui::Icon::Phone,
+                        "没有已发现的小米设备",
+                        "启动接收服务后点击「刷新」，或输入手机 IP:端口 手动探测",
+                        p,
+                    ));
+                }
+            } else {
+                let cards: Vec<gpui::AnyElement> = self
+                    .peers
+                    .iter()
+                    .map(|peer| {
+                        let target = peer.clone();
+                        let send = cx.listener(move |this, _, _window, cx| {
+                            this.send_to(target.clone(), cx);
+                        });
+                        let is_computer = peer.is_computer();
+                        let mirror_peer = peer.clone();
+                        let on_mirror = (!is_computer).then(|| {
+                            Box::new(cx.listener(move |this, _, _window, cx| {
+                                this.start_mirror(mirror_peer.clone(), false, cx);
+                            })) as ui::ClickHandler
+                        });
+                        let apps_peer = peer.clone();
+                        let on_independent_apps = (peer.same_account && !is_computer).then(|| {
+                            Box::new(cx.listener(move |this, _, _window, cx| {
+                                this.start_independent_app_picker(apps_peer.clone(), cx);
+                            })) as ui::ClickHandler
+                        });
+                        let relay_peer = peer.clone();
+                        let on_app_relay = (peer.same_account && !is_computer).then(|| {
+                            Box::new(cx.listener(move |this, _, _window, cx| {
+                                this.start_app_window(
+                                    relay_peer.clone(),
+                                    String::new(),
+                                    String::new(),
+                                    cx,
+                                );
+                            })) as ui::ClickHandler
+                        });
+                        let cam_peer = peer.clone();
+                        let on_camera = (peer.same_account && !is_computer).then(|| {
+                            Box::new(cx.listener(move |this, _, _window, cx| {
+                                this.start_camera(cam_peer.clone(), cx);
+                            })) as ui::ClickHandler
+                        });
+                        let pin_did = peer.did.clone();
+                        let on_pin = cx.listener(move |this, _, _window, cx| {
+                            this.toggle_pin_peer(pin_did.clone(), cx);
+                        });
+                        let pinned = self
+                            .settings
+                            .pinned_did
+                            .as_deref()
+                            .is_some_and(|p| p.eq_ignore_ascii_case(&peer.did));
+                        ui::peer_card(
+                            ui::PeerCardInfo {
+                                did: &peer.did,
+                                name: &peer.name,
+                                addr: &format!("{}:{}", peer.ip, peer.port),
+                                same_account: peer.same_account,
+                                is_computer,
+                                pinned,
+                                enabled: has_files && !busy,
+                                on_pin: Some(Box::new(on_pin) as ui::ClickHandler),
+                                on_mirror,
+                                on_independent_apps,
+                                on_app_relay,
+                                on_camera,
+                            },
+                            p,
+                            (
+                                &self.hover_flag_by(&peer.did),
+                                self.on_hover_by(&peer.did, cx),
+                            ),
+                            send,
+                        )
+                    })
+                    .collect();
+                items.push(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .children(cards)
+                        .into_any_element(),
+                );
+            }
+        }
+
+        // Manual address probe (LocalSend and Xiaomi).
+        let manual_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(self.manual_addr_input.clone()),
+            )
+            .child(ui::button(
+                "share-manual-probe",
+                "探测",
+                ui::ButtonVariant::Standard,
+                p,
+                probe_manual,
+            ))
+            .into_any_element();
+        items.push(manual_row);
+
+        // Shared file staging box.
         let picked: Vec<String> = self
             .picked
             .iter()
@@ -3497,14 +4377,6 @@ impl RootView {
                 )
             })
             .collect();
-
-        let pick_folders = cx.listener(|this, _, _window, _cx| {
-            this.pick_folders();
-        });
-        let probe_manual = cx.listener(|this, _, _window, cx| {
-            let addr = this.manual_addr_input.read(cx).text().to_owned();
-            this.probe_manual_addr(addr, false, cx);
-        });
         let mut send_actions: Vec<gpui::AnyElement> = vec![ui::hyperlink_button(
             SharedString::from("pick-folders"),
             Some(ui::Icon::FolderOpen),
@@ -3523,32 +4395,6 @@ impl RootView {
                 clear_picked,
             ));
         }
-
-        let manual_row = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .child(self.manual_addr_input.clone()),
-            )
-            .child(ui::button(
-                "share-manual-probe",
-                "直连",
-                ui::ButtonVariant::Standard,
-                p,
-                probe_manual,
-            ))
-            .into_any_element();
-
-        // Drag-over state for the box: gpui reports every pointer move of a
-        // drag to this listener, inside the box or out, so containment is
-        // decided here rather than by hover (which gpui suppresses during
-        // drags). Rendered only while the drag is actually in flight, so a
-        // drag that leaves the window never leaves the box lit up.
         let drag_move = cx.listener(
             |this, event: &gpui::DragMoveEvent<gpui::ExternalPaths>, _window, cx| {
                 let over = event.bounds.contains(&event.event.position);
@@ -3561,9 +4407,6 @@ impl RootView {
         );
         let send_drag_over = ui::hover_flag();
         send_drag_over.set(self.hover_flag_by("send-box-drag").get() && cx.has_active_drag());
-        // Hover feedback: the dashed frame fades to accent while the pointer is
-        // over the box. gpui suppresses hover during a drag, which is why the
-        // drag state is tracked separately above.
         let send_hover = self.hover_flag_by("send-box-hover");
         let send_hover_listener = cx.listener(|this, hovered: &bool, _window, cx| {
             let flag = this.hover_flag_by("send-box-hover");
@@ -3572,67 +4415,713 @@ impl RootView {
                 cx.notify();
             }
         });
+        items.push(div().h(px(8.)).into_any_element());
+        items.push(ui::section_header("发送文件", send_actions));
+        items.push(ui::send_box(
+            &picked,
+            busy,
+            &send_hover,
+            &send_drag_over,
+            p,
+            ui::SendBoxHandlers {
+                pick: Box::new(pick_files),
+                hover: Box::new(send_hover_listener),
+                drag_move: Box::new(drag_move),
+                drop: Box::new(
+                    cx.listener(|this, paths: &gpui::ExternalPaths, _window, cx| {
+                        this.hover_flag_by("send-box-drag").set(false);
+                        this.handle_drop(paths.paths(), cx);
+                    }),
+                ),
+            },
+        ));
 
-        self.scroll_page(
-            "share-scroll",
-            vec![
-                ui::section_header(
-                    "附近小米设备",
-                    [ui::hyperlink_button(
-                        SharedString::from("refresh-peers"),
-                        Some(ui::Icon::ArrowClockwise),
-                        if self.discovering {
-                            "查找中…"
-                        } else {
-                            "刷新"
-                        },
-                        !self.discovering,
-                        p,
-                        refresh,
-                    )],
-                ),
-                peer_list,
-                manual_row,
-                div().h(px(8.)).into_any_element(),
-                ui::section_header("发送文件", send_actions),
-                ui::send_box(
-                    &picked,
-                    busy,
-                    &send_hover,
-                    &send_drag_over,
-                    p,
-                    ui::SendBoxHandlers {
-                        pick: Box::new(pick_files),
-                        hover: Box::new(send_hover_listener),
-                        drag_move: Box::new(drag_move),
-                        // The platform registers an OLE IDropTarget on the
-                        // window and hands the CF_HDROP file list here.
-                        drop: Box::new(cx.listener(
-                            |this, paths: &gpui::ExternalPaths, _window, cx| {
-                                this.hover_flag_by("send-box-drag").set(false);
-                                this.handle_drop(paths.paths(), cx);
-                            },
-                        )),
-                    },
-                ),
-                div().h(px(8.)).into_any_element(),
-                ui::section_header(
-                    "传输记录",
-                    [ui::hyperlink_button(
-                        SharedString::from("open-inbox"),
-                        Some(ui::Icon::FolderOpen),
-                        "打开接收目录",
-                        true,
-                        p,
-                        open_inbox,
-                    )],
-                ),
-                transfer_list,
-            ],
-            None,
+        items.push(div().h(px(8.)).into_any_element());
+        items.push(ui::section_header(
+            "最近传输",
+            [ui::hyperlink_button(
+                SharedString::from("open-inbox"),
+                Some(ui::Icon::FolderOpen),
+                "打开接收目录",
+                true,
+                p,
+                open_inbox,
+            )],
+        ));
+        items.push(self.transfer_history(
+            "手机和 LocalSend 设备发来的文件、以及本机发出的文件都会显示在这里",
             p,
             cx,
-        )
+        ));
+
+        self.scroll_page("share-scroll", items, None, p, cx)
+    }
+
+    /// Tab: 文件传输 — staged files, outgoing LocalSend tasks, incoming
+    /// requests and unified history.
+    fn render_transfers(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let open_inbox = cx.listener(|this, _, _window, _cx| {
+            this.open_inbox();
+        });
+        let mut items: Vec<gpui::AnyElement> = Vec::new();
+
+        if !self.localsend.is_running() {
+            let err = self.localsend.error.clone();
+            items.push(ui::card(
+                "card-localsend-off",
+                p,
+                [
+                    div()
+                        .text_size(px(ui::BODY_STRONG.size))
+                        .line_height(px(ui::BODY_STRONG.line))
+                        .font_weight(ui::BODY_STRONG.weight)
+                        .child("LocalSend 协议未启动")
+                        .into_any_element(),
+                    div()
+                        .text_size(px(ui::CAPTION.size))
+                        .line_height(px(ui::CAPTION.line))
+                        .text_color(argb(p.muted()))
+                        .child(err.unwrap_or_else(|| {
+                            "在「设置 → 协议」中开启后，可收发局域网 LocalSend v2 文件".to_owned()
+                        }))
+                        .into_any_element(),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(8.))
+                        .child(ui::button(
+                            "transfers-goto-protocol",
+                            "前往协议设置",
+                            ui::ButtonVariant::Accent,
+                            p,
+                            cx.listener(|this, _, _, cx| {
+                                this.settings_section = SettingsSection::Protocol;
+                                this.switch_tab(Tab::Settings, cx);
+                            }),
+                        ))
+                        .into_any_element(),
+                ],
+            ));
+        }
+
+        // Staged files.
+        if self.picked.is_empty() {
+            items.push(ui::empty_state(
+                "transfers-empty-pending",
+                ui::Icon::ArrowUpload,
+                "还没有待发送文件",
+                "到「设备雷达」拖入或选择文件，再选择附近的设备",
+                p,
+            ));
+        } else {
+            let names: Vec<String> = self
+                .picked
+                .iter()
+                .take(4)
+                .map(|path| {
+                    path.file_name().map_or_else(
+                        || path.to_string_lossy().to_string(),
+                        |name| name.to_string_lossy().to_string(),
+                    )
+                })
+                .collect();
+            let more = self.picked.len().saturating_sub(names.len());
+            let summary = if more > 0 {
+                format!("{} 等 {} 个文件", names.join(" / "), self.picked.len())
+            } else {
+                format!("{} 个文件：{}", self.picked.len(), names.join(" / "))
+            };
+            items.push(ui::card(
+                "card-pending",
+                p,
+                [
+                    div()
+                        .text_size(px(ui::BODY_STRONG.size))
+                        .line_height(px(ui::BODY_STRONG.line))
+                        .font_weight(ui::BODY_STRONG.weight)
+                        .child(format!("待发送 · {} 个文件", self.picked.len()))
+                        .into_any_element(),
+                    div()
+                        .text_size(px(ui::CAPTION.size))
+                        .line_height(px(ui::CAPTION.line))
+                        .text_color(argb(p.muted()))
+                        .child(summary)
+                        .into_any_element(),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(8.))
+                        .child(ui::button(
+                            "transfers-goto-radar",
+                            "选择设备并发送",
+                            ui::ButtonVariant::Accent,
+                            p,
+                            cx.listener(|this, _, _, cx| this.switch_tab(Tab::Share, cx)),
+                        ))
+                        .child(ui::button(
+                            "transfers-clear-picked",
+                            "清除",
+                            ui::ButtonVariant::Standard,
+                            p,
+                            cx.listener(|this, _, _, cx| {
+                                this.picked.clear();
+                                cx.notify();
+                            }),
+                        ))
+                        .into_any_element(),
+                ],
+            ));
+        }
+
+        // Outgoing LocalSend tasks.
+        items.push(ui::section_header("发送队列", []));
+        if self.localsend.tasks.is_empty() {
+            items.push(
+                div()
+                    .debug_selector(|| "transfers-no-tasks".into())
+                    .text_size(px(ui::CAPTION.size))
+                    .line_height(px(ui::CAPTION.line))
+                    .text_color(argb(p.muted()))
+                    .child("没有正在进行的 LocalSend 发送任务")
+                    .into_any_element(),
+            );
+        }
+        let tasks: Vec<crate::localsend::Task> = self.localsend.tasks.clone();
+        for (index, task) in tasks.iter().enumerate() {
+            #[allow(clippy::cast_precision_loss)]
+            let fraction = if task.snapshot.total_bytes > 0 {
+                task.snapshot.sent_bytes as f32 / task.snapshot.total_bytes as f32
+            } else if task.snapshot.phase == "completed" {
+                1.0
+            } else {
+                0.0
+            };
+            let percent = (fraction.clamp(0.0, 1.0) * 100.0).round();
+            let phase = match task.snapshot.phase.as_str() {
+                "preparing" => "正在准备".to_owned(),
+                "waiting" => "等待对方确认".to_owned(),
+                "transferring" => format!("{percent:.0}%"),
+                "completed" => "已完成".to_owned(),
+                "failed" => "发送失败".to_owned(),
+                "cancelled" => "已取消".to_owned(),
+                other => other.to_owned(),
+            };
+            let mut subtitle = format!(
+                "LocalSend · {phase} · {} / {}",
+                format_bytes(task.snapshot.sent_bytes),
+                format_bytes(task.snapshot.total_bytes)
+            );
+            if let Some(error) = &task.snapshot.error {
+                subtitle.push_str(&format!(" · {error}"));
+            }
+            let task_id = task.id.clone();
+            let retry_task = task.clone();
+            let mut actions: Vec<gpui::AnyElement> = Vec::new();
+            if task.finished {
+                if matches!(task.snapshot.phase.as_str(), "failed" | "cancelled") {
+                    actions.push(ui::button(
+                        SharedString::from(format!("localsend-retry-{index}")),
+                        "重试",
+                        ui::ButtonVariant::Standard,
+                        p,
+                        cx.listener(move |this, _, _, cx| {
+                            let stamp = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map_or(0, |d| d.as_secs());
+                            let started = this.localsend.send(
+                                retry_task.target_id.clone(),
+                                retry_task.target_name.clone(),
+                                retry_task.target.clone(),
+                                retry_task.paths.clone(),
+                                stamp,
+                            );
+                            if started.is_some() {
+                                this.localsend.dismiss_task(&retry_task.id);
+                            }
+                            cx.notify();
+                        }),
+                    ));
+                }
+                actions.push(ui::button(
+                    SharedString::from(format!("localsend-remove-{index}")),
+                    "移除",
+                    ui::ButtonVariant::Standard,
+                    p,
+                    cx.listener(move |this, _, _, cx| {
+                        this.localsend.dismiss_task(&task_id);
+                        cx.notify();
+                    }),
+                ));
+            } else {
+                actions.push(ui::button(
+                    SharedString::from(format!("localsend-cancel-{index}")),
+                    "取消",
+                    ui::ButtonVariant::Standard,
+                    p,
+                    cx.listener(move |this, _, _, cx| {
+                        this.localsend.cancel(&task_id);
+                        cx.notify();
+                    }),
+                ));
+            }
+            items.push(ui::card(
+                "card-task",
+                p,
+                [
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(ui::text_row(
+                            &format!("发送到 {}", task.target_name),
+                            &subtitle,
+                            p,
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(px(6.))
+                                .children(actions)
+                                .into_any_element(),
+                        )
+                        .into_any_element(),
+                    ui::progress_bar(fraction, p),
+                ],
+            ));
+        }
+
+        // Incoming LocalSend sessions.
+        items.push(ui::section_header("接收请求", []));
+        let sessions: Vec<mc_localsend::server::SessionSnapshot> = self.localsend.sessions.clone();
+        if sessions.is_empty() {
+            items.push(
+                div()
+                    .debug_selector(|| "transfers-no-incoming".into())
+                    .text_size(px(ui::CAPTION.size))
+                    .line_height(px(ui::CAPTION.line))
+                    .text_color(argb(p.muted()))
+                    .child("没有等待确认的接收请求；LocalSend 设备发来文件时会先在这里确认")
+                    .into_any_element(),
+            );
+        }
+        for (index, session) in sessions.iter().enumerate() {
+            let count = session.files.len();
+            let state = session.state.clone();
+            #[allow(clippy::cast_precision_loss)]
+            let fraction = if session.total_size > 0 {
+                session.received_bytes as f32 / session.total_size as f32
+            } else if state == "done" {
+                1.0
+            } else {
+                0.0
+            };
+            let percent = (fraction.clamp(0.0, 1.0) * 100.0).round();
+            let title = match state.as_str() {
+                "pending" => format!("接收请求 · {}", session.sender.alias),
+                "active" | "done" => format!("正在接收 · {}", session.sender.alias),
+                _ => format!("已拒绝 · {}", session.sender.alias),
+            };
+            let subtitle = match state.as_str() {
+                "pending" => format!(
+                    "LocalSend · {count} 个文件 · {}",
+                    format_bytes(session.total_size)
+                ),
+                "active" => format!(
+                    "LocalSend · {percent:.0}% · {} / {}",
+                    format_bytes(session.received_bytes),
+                    format_bytes(session.total_size)
+                ),
+                "done" => format!(
+                    "LocalSend · 已保存 {count} 个文件到接收目录 · {}",
+                    format_bytes(session.total_size)
+                ),
+                _ => format!("LocalSend · {count} 个文件未接收"),
+            };
+            let session_id = session.session_id.clone();
+            let mut actions: Vec<gpui::AnyElement> = Vec::new();
+            if state == "pending" {
+                let accept_id = session_id.clone();
+                let decline_id = session_id.clone();
+                actions.push(ui::button(
+                    SharedString::from(format!("localsend-accept-{index}")),
+                    "接受",
+                    ui::ButtonVariant::Accent,
+                    p,
+                    cx.listener(move |this, _, _, cx| {
+                        if this.localsend.accept(&accept_id) {
+                            this.push_log(LogEntry::info("已接受 LocalSend 接收请求"));
+                        }
+                        cx.notify();
+                    }),
+                ));
+                actions.push(ui::button(
+                    SharedString::from(format!("localsend-decline-{index}")),
+                    "拒绝",
+                    ui::ButtonVariant::Standard,
+                    p,
+                    cx.listener(move |this, _, _, cx| {
+                        if this.localsend.decline(&decline_id) {
+                            this.push_log(LogEntry::warn("已拒绝 LocalSend 接收请求"));
+                        }
+                        cx.notify();
+                    }),
+                ));
+            } else if state == "done" {
+                let paths: Vec<std::path::PathBuf> = session
+                    .files
+                    .iter()
+                    .filter_map(|file| file.saved_path.clone())
+                    .map(std::path::PathBuf::from)
+                    .collect();
+                if let Some(path) = paths.first().cloned() {
+                    actions.push(ui::hyperlink_button(
+                        SharedString::from(format!("localsend-open-{index}")),
+                        Some(ui::Icon::FolderOpen),
+                        "打开所在位置",
+                        true,
+                        p,
+                        cx.listener(move |this, _, _, _cx| {
+                            let fallback = this.settings.inbox_dir();
+                            crate::tray::reveal_in_explorer(&path, &fallback);
+                        }),
+                    ));
+                }
+            }
+            items.push(ui::card(
+                "card-session",
+                p,
+                [
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(ui::text_row(&title, &subtitle, p))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(px(6.))
+                                .children(actions)
+                                .into_any_element(),
+                        )
+                        .into_any_element(),
+                    ui::progress_bar(fraction, p),
+                ],
+            ));
+        }
+
+        items.push(div().h(px(8.)).into_any_element());
+        items.push(ui::section_header(
+            "历史记录",
+            [ui::hyperlink_button(
+                SharedString::from("open-inbox"),
+                Some(ui::Icon::FolderOpen),
+                "打开接收目录",
+                true,
+                p,
+                open_inbox,
+            )],
+        ));
+        items.push(self.transfer_history("小米互传与 LocalSend 的收发记录都会显示在这里", p, cx));
+
+        self.scroll_page("transfers-scroll", items, None, p, cx)
+    }
+
+    /// Tab: 通知 — Xiaomi notification sync, subscription list and permission.
+    fn render_notifications(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let toggle_notif = cx.listener(|this, _, _window, cx| {
+            this.toggle_notification_sync();
+            cx.notify();
+        });
+        let open_config = cx.listener(|this, _, _window, cx| {
+            this.open_notification_config();
+            cx.notify();
+        });
+        let reload_config = cx.listener(|this, _, _window, cx| {
+            this.reload_notification_config();
+            cx.notify();
+        });
+        let notif_on = self.settings.notification_sync;
+        let caption = |text: &str, colour| {
+            div()
+                .text_size(px(ui::CAPTION.size))
+                .line_height(px(ui::CAPTION.line))
+                .text_color(argb(colour))
+                .child(text.to_owned())
+                .into_any_element()
+        };
+        let mut items: Vec<gpui::AnyElement> = Vec::new();
+        items.push(ui::section_header("通知同步", []));
+        items.push(ui::card(
+            "card-notif-sync",
+            p,
+            [
+                self.switch_row(
+                    "notif-sync",
+                    (
+                        "同步手机锁屏通知",
+                        "仅支持同账号小米设备；手机锁屏时收到的通知以 Windows 通知显示（手机需确认授权）",
+                    ),
+                    notif_on,
+                    p,
+                    toggle_notif,
+                    cx,
+                ),
+                caption(
+                    &self.notification_sync.summary(),
+                    if notif_on {
+                        p.text_secondary
+                    } else {
+                        p.text_tertiary
+                    },
+                ),
+            ],
+        ));
+        items.push(div().h(px(8.)).into_any_element());
+        items.push(ui::section_header("应用订阅", []));
+        items.push(ui::card(
+            "card-notif-apps",
+            p,
+            [
+                caption(
+                    "订阅名单保存在本机 JSON 文件里；名单外的应用不会转发，修改后可重新加载生效。",
+                    p.muted(),
+                ),
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(4.))
+                    .child(ui::hyperlink_button(
+                        SharedString::from("notif-open-config"),
+                        Some(ui::Icon::FolderOpen),
+                        "打开订阅名单 (JSON)",
+                        true,
+                        p,
+                        open_config,
+                    ))
+                    .child(ui::hyperlink_button(
+                        SharedString::from("notif-reload"),
+                        Some(ui::Icon::ArrowClockwise),
+                        "重新加载名单",
+                        true,
+                        p,
+                        reload_config,
+                    ))
+                    .into_any_element(),
+            ],
+        ));
+        items.push(div().h(px(8.)).into_any_element());
+        items.push(ui::section_header("通知权限", []));
+        let permission: Vec<gpui::AnyElement> = match self.notif_permission.warning() {
+            Some(warn) => vec![
+                div()
+                    .p(px(8.))
+                    .rounded(px(6.))
+                    .bg(argb(p.caution_bg))
+                    .child(caption(warn, p.caution))
+                    .into_any_element(),
+                ui::hyperlink_button(
+                    SharedString::from("open-win-notif-settings"),
+                    None,
+                    "打开 Windows 通知设置",
+                    true,
+                    p,
+                    cx.listener(|_, _, _, _| {
+                        Self::open_external("ms-settings:notifications");
+                    }),
+                ),
+            ],
+            None => vec![caption(
+                "Windows 通知权限正常，通知可以显示在操作中心。",
+                p.muted(),
+            )],
+        };
+        items.push(ui::card("card-notif-permission", p, permission));
+        items.push(div().h(px(8.)).into_any_element());
+        items.push(ui::section_header("验证码", []));
+        items.push(ui::card(
+            "card-notif-captcha",
+            p,
+            [caption(
+                "默认不自动提取或复制验证码，避免敏感内容进入普通日志与剪贴板历史。",
+                p.muted(),
+            )],
+        ));
+        self.scroll_page("notifications-scroll", items, None, p, cx)
+    }
+
+    /// Tab: 妙享桌面 — Xiaomi mirroring entries and decoder diagnostics.
+    fn render_desktop(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let mut items: Vec<gpui::AnyElement> = Vec::new();
+        items.push(ui::section_header("小米设备", []));
+        let phones: Vec<Peer> = self
+            .peers
+            .iter()
+            .filter(|peer| !peer.is_computer())
+            .cloned()
+            .collect();
+        if phones.is_empty() {
+            items.push(ui::empty_state(
+                "desktop-empty",
+                ui::Icon::Phone,
+                "未发现可投屏的小米设备",
+                "请先启动小米互传服务并刷新设备；LocalSend 设备不支持投屏",
+                p,
+            ));
+        }
+        for (index, peer) in phones.iter().enumerate() {
+            let mirror_peer = peer.clone();
+            let apps_peer = peer.clone();
+            let can_apps = peer.same_account;
+            let detail = if peer.same_account {
+                "已连接同账号 · 可打开主屏投屏或独立应用"
+            } else {
+                "未登录同一小米账号 · 投屏需手机端确认，独立应用不可用"
+            };
+            let mut actions: Vec<gpui::AnyElement> = vec![ui::button(
+                SharedString::from(format!("desktop-mirror-{index}")),
+                "打开主屏",
+                ui::ButtonVariant::Accent,
+                p,
+                cx.listener(move |this, _, _, cx| {
+                    this.start_mirror(mirror_peer.clone(), false, cx);
+                }),
+            )];
+            if can_apps {
+                actions.push(ui::button(
+                    SharedString::from(format!("desktop-apps-{index}")),
+                    "独立应用",
+                    ui::ButtonVariant::Standard,
+                    p,
+                    cx.listener(move |this, _, _, cx| {
+                        this.start_independent_app_picker(apps_peer.clone(), cx);
+                    }),
+                ));
+            }
+            items.push(ui::card(
+                "card-desktop-peer",
+                p,
+                [div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(ui::text_row(
+                        &peer.name,
+                        &format!("{}:{} · {detail}", peer.ip, peer.port),
+                        p,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(6.))
+                            .children(actions)
+                            .into_any_element(),
+                    )
+                    .into_any_element()],
+            ));
+        }
+        items.push(div().h(px(8.)).into_any_element());
+        items.push(ui::section_header("连接与解码", []));
+        items.push(ui::card(
+            "card-desktop-hevc",
+            p,
+            [div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(ui::text_row(
+                    "HEVC 解码器",
+                    "投屏与相机使用系统 HEVC 扩展解码，缺失时会给出安装提示",
+                    p,
+                ))
+                .child(ui::button(
+                    "desktop-hevc-check",
+                    "检测 HEVC",
+                    ui::ButtonVariant::Standard,
+                    p,
+                    cx.listener(|this, _, _, cx| {
+                        let available = this.check_hevc_and_warn(cx);
+                        this.push_log(if available {
+                            LogEntry::success("HEVC 解码器可用")
+                        } else {
+                            LogEntry::warn("未检测到 HEVC 解码器")
+                        });
+                    }),
+                ))
+                .into_any_element()],
+        ));
+        self.scroll_page("desktop-scroll", items, None, p, cx)
+    }
+
+    /// Tab: 手机相机 — Xiaomi camera preview entries.
+    fn render_camera(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let mut items: Vec<gpui::AnyElement> = Vec::new();
+        items.push(ui::section_header("选择设备", []));
+        let phones: Vec<Peer> = self
+            .peers
+            .iter()
+            .filter(|peer| peer.same_account && !peer.is_computer())
+            .cloned()
+            .collect();
+        if phones.is_empty() {
+            items.push(ui::empty_state(
+                "camera-empty",
+                ui::Icon::Phone,
+                "没有可用的同账号手机",
+                "相机预览需要同账号的小米手机；LocalSend 设备不支持相机",
+                p,
+            ));
+        }
+        for (index, peer) in phones.iter().enumerate() {
+            let cam_peer = peer.clone();
+            items.push(ui::card(
+                "card-camera-peer",
+                p,
+                [div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(ui::text_row(
+                        &peer.name,
+                        &format!("同账号 · {}:{} · 按需启动相机预览", peer.ip, peer.port),
+                        p,
+                    ))
+                    .child(ui::button(
+                        SharedString::from(format!("camera-start-{index}")),
+                        "启动相机",
+                        ui::ButtonVariant::Accent,
+                        p,
+                        cx.listener(move |this, _, _, cx| {
+                            this.start_camera(cam_peer.clone(), cx);
+                        }),
+                    ))
+                    .into_any_element()],
+            ));
+        }
+        items.push(div().h(px(8.)).into_any_element());
+        items.push(ui::card(
+            "card-camera-note",
+            p,
+            [div()
+                .text_size(px(ui::CAPTION.size))
+                .line_height(px(ui::CAPTION.line))
+                .text_color(argb(p.muted()))
+                .child("预览窗口按需创建，关闭后释放解码与视频资源；LocalSend 协议不提供相机能力。")
+                .into_any_element()],
+        ));
+        self.scroll_page("camera-scroll", items, None, p, cx)
     }
 
     /// Opens the native multi-file picker; the result lands in `picked` via
@@ -4071,9 +5560,623 @@ impl RootView {
         )
     }
 
-    /// Tab: 设置 — advertised name, inbox directory, behaviour switches and
-    /// the about card, grouped into Win11 cards.
+    /// Tab: 设置 — sub-pages (常规 / 协议 / 账号 / 诊断 / 接收与悬浮岛 / 关于)
+    /// switched inside the same window.
     fn render_settings(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let tabs: Vec<gpui::AnyElement> = SettingsSection::ALL
+            .iter()
+            .map(|section| {
+                let section = *section;
+                let active = self.settings_section == section;
+                div()
+                    .id(SharedString::from(format!(
+                        "settings-tab-{}",
+                        section.key()
+                    )))
+                    .debug_selector(move || format!("settings-tab-{}", section.key()))
+                    .h(px(36.))
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(6.))
+                    .bg(argb(if active { p.bg_tertiary } else { 0x0000_0000 }))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings_section = section;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(ui::BODY.size))
+                            .line_height(px(ui::BODY.line))
+                            .font_weight(if active {
+                                gpui::FontWeight::SEMIBOLD
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .text_color(argb(if active {
+                                p.accent_text
+                            } else {
+                                p.text_secondary
+                            }))
+                            .child(section.label().to_owned()),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        let tabs_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.))
+            .px(px(24.))
+            .pb(px(6.))
+            .children(tabs)
+            .into_any_element();
+
+        if self.settings_section == SettingsSection::Account {
+            return div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .child(tabs_row)
+                .child(self.render_account(p, cx))
+                .into_any_element();
+        }
+
+        let items = match self.settings_section {
+            SettingsSection::Account => unreachable!(),
+            SettingsSection::General => self.settings_general(p, cx),
+            SettingsSection::Protocol => self.settings_protocol(p, cx),
+            SettingsSection::Diagnostics => self.settings_diagnostics(p, cx),
+            SettingsSection::Receive => self.settings_receive(p, cx),
+            SettingsSection::About => self.settings_about(p, cx),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .child(tabs_row)
+            .child(self.scroll_page("settings-scroll", items, None, p, cx))
+            .into_any_element()
+    }
+
+    /// Shared caption helper for settings cards.
+    fn settings_caption(text: &str, colour: u32) -> gpui::AnyElement {
+        div()
+            .text_size(px(ui::CAPTION.size))
+            .line_height(px(ui::CAPTION.line))
+            .text_color(argb(colour))
+            .child(text.to_owned())
+            .into_any_element()
+    }
+
+    /// Shared heading helper for settings cards.
+    fn settings_heading(text: &str) -> gpui::AnyElement {
+        div()
+            .text_size(px(ui::BODY.size))
+            .line_height(px(ui::BODY.line))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .child(text.to_owned())
+            .into_any_element()
+    }
+
+    /// Shared divider helper for settings cards.
+    fn settings_divider(p: &ui::Palette) -> gpui::AnyElement {
+        div()
+            .h(px(1.))
+            .w_full()
+            .bg(argb(p.divider))
+            .into_any_element()
+    }
+
+    /// Settings → 常规: device name, startup, panel behaviour and mirror prefs.
+    fn settings_general(&self, p: &ui::Palette, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        let toggle_launch = cx.listener(|this, _, _window, cx| {
+            this.set_launch_at_login(!this.settings.launch_at_login);
+            cx.notify();
+        });
+        let reset_trust = cx.listener(|this, _, _window, cx| {
+            crate::trust::reset_key(&crate::trust::default_key_path());
+            let _ = this.service.update_trust_capability(None, false);
+            this.push_log(LogEntry::info("已重置跨端解锁密钥绑定"));
+            cx.notify();
+        });
+        let mut items: Vec<gpui::AnyElement> = vec![
+            ui::section_header("常规", []),
+            ui::card(
+                "card-name",
+                p,
+                [
+                    Self::settings_heading("本机广播名称"),
+                    Self::settings_caption(
+                        "用于局域网广播与投屏虚拟屏标题（修改后立即重启服务生效）。",
+                        p.text_secondary,
+                    ),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().flex_1().min_w(px(0.)).child(self.device_name_input.clone()))
+                        .child(ui::button(
+                            "save-device-name",
+                            "保存",
+                            ui::ButtonVariant::Standard,
+                            p,
+                            cx.listener(|this, _, _window, cx| {
+                                let val = this.device_name_input.read(cx).text().to_owned();
+                                this.apply_device_name(val, cx);
+                            }),
+                        ))
+                        .into_any_element(),
+                ],
+            ),
+            div().h(px(8.)).into_any_element(),
+            ui::section_header("启动与窗口", []),
+            ui::card(
+                "card-behavior",
+                p,
+                [
+                    self.switch_row(
+                        "launch-at-login",
+                        (
+                            "登录时自动启动",
+                            "登录 Windows 时在后台启动 MILocalConnect（写入当前用户的启动项）",
+                        ),
+                        self.settings.launch_at_login,
+                        p,
+                        toggle_launch,
+                        cx,
+                    ),
+                    Self::settings_divider(p),
+                    self.switch_row(
+                        "autostart",
+                        (
+                            "启动时自动开启接收服务",
+                            "MILocalConnect 启动后立即广播并接收，不必再点「启动」",
+                        ),
+                        self.settings.autostart_service,
+                        p,
+                        cx.listener(|this, _, _window, cx| {
+                            this.settings.autostart_service = !this.settings.autostart_service;
+                            this.settings.save();
+                            cx.notify();
+                        }),
+                        cx,
+                    ),
+                    Self::settings_divider(p),
+                    self.switch_row(
+                        "hide-panel-on-blur",
+                        (
+                            "点击主面板外自动收起",
+                            "主窗口作为工作区保持显示；隐藏请使用标题栏关闭或托盘菜单",
+                        ),
+                        false,
+                        p,
+                        cx.listener(|_this, _, _window, cx| cx.notify()),
+                        cx,
+                    ),
+                    Self::settings_divider(p),
+                    self.switch_row(
+                        "windows-hello-unlock",
+                        (
+                            "跨端 Windows Hello 解锁",
+                            "手机锁屏开启投屏时，使用本机 Windows Hello 与独立 RSA-2048 密钥远程解锁",
+                        ),
+                        self.settings.windows_hello_unlock,
+                        p,
+                        cx.listener(|this, _, _window, cx| {
+                            this.settings.windows_hello_unlock =
+                                !this.settings.windows_hello_unlock;
+                            this.settings.save();
+                            let pub_hex = this.settings.windows_hello_unlock.then(|| {
+                                crate::trust::load_public_key_hex(
+                                    &crate::trust::default_key_path(),
+                                )
+                            }).flatten();
+                            let avail = this.settings.windows_hello_unlock
+                                && crate::trust::is_windows_hello_available();
+                            let _ = this.service.update_trust_capability(pub_hex, avail);
+                            cx.notify();
+                        }),
+                        cx,
+                    ),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(Self::settings_caption(
+                            if crate::trust::load_public_key_hex(
+                                &crate::trust::default_key_path(),
+                            )
+                            .is_some()
+                            {
+                                "本机已生成跨端解锁密钥"
+                            } else {
+                                "尚未绑定，首次锁屏投屏时将自动生成"
+                            },
+                            p.text_secondary,
+                        ))
+                        .child(ui::hyperlink_button(
+                            SharedString::from("reset-trust-key"),
+                            None,
+                            "重置绑定",
+                            true,
+                            p,
+                            reset_trust,
+                        ))
+                        .into_any_element(),
+                ],
+            ),
+            div().h(px(8.)).into_any_element(),
+            ui::section_header("妙享桌面", []),
+            ui::card(
+                "card-mirror-prefs",
+                p,
+                [
+                    Self::settings_heading("妙享桌面滚轮速度"),
+                    Self::settings_caption(
+                        "每个鼠标滚轮刻度在手机画面中移动的像素数（1–1024，默认 96；触控板不受影响）",
+                        p.text_secondary,
+                    ),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(self.mirror_wheel_input.clone()),
+                        )
+                        .child(ui::button(
+                            "save-mirror-wheel",
+                            "保存",
+                            ui::ButtonVariant::Standard,
+                            p,
+                            cx.listener(|this, _, _window, cx| {
+                                let raw = this.mirror_wheel_input.read(cx).text().to_owned();
+                                this.apply_mirror_wheel_input(raw, cx);
+                            }),
+                        ))
+                        .into_any_element(),
+                    Self::settings_divider(p),
+                    Self::settings_heading("妙享桌面默认音量"),
+                    Self::settings_caption(
+                        &format!(
+                            "本机播放音量百分比，仅控制本机音量，不改变手机媒体音量（0–100，默认 {}）",
+                            mirror_volume_percent(crate::settings::DEFAULT_MIRROR_VOLUME)
+                        ),
+                        p.text_secondary,
+                    ),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(self.mirror_volume_input.clone()),
+                        )
+                        .child(ui::button(
+                            "save-mirror-volume",
+                            "保存",
+                            ui::ButtonVariant::Standard,
+                            p,
+                            cx.listener(|this, _, _window, cx| {
+                                let raw = this.mirror_volume_input.read(cx).text().to_owned();
+                                this.apply_mirror_volume_input(raw, cx);
+                            }),
+                        ))
+                        .into_any_element(),
+                    Self::settings_divider(p),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(Self::settings_heading("独立应用显示密度"))
+                                .child(Self::settings_caption(
+                                    "打开手机独立应用窗口时的默认虚拟分辨率档位",
+                                    p.text_secondary,
+                                )),
+                        )
+                        .child(ui::button(
+                            "mirror-default-scale",
+                            match self.current_app_display_scale() {
+                                AppDisplayScale::Native => "省电 2×",
+                                AppDisplayScale::Tablet => "均衡 3×",
+                                AppDisplayScale::Compact => "高清 3.6×",
+                                AppDisplayScale::HighRes => "超紧凑 4×",
+                            },
+                            ui::ButtonVariant::Standard,
+                            p,
+                            cx.listener(|this, _, _window, cx| {
+                                let next = match this.current_app_display_scale() {
+                                    AppDisplayScale::Native => AppDisplayScale::Tablet,
+                                    AppDisplayScale::Tablet => AppDisplayScale::Compact,
+                                    AppDisplayScale::Compact => AppDisplayScale::HighRes,
+                                    AppDisplayScale::HighRes => AppDisplayScale::Native,
+                                };
+                                this.settings.app_display_scale = next.as_str().to_owned();
+                                this.settings.save();
+                                cx.notify();
+                            }),
+                        ))
+                        .into_any_element(),
+                ],
+            ),
+        ];
+        items.shrink_to_fit();
+        items
+    }
+
+    /// Settings → 协议: Xiaomi service, LocalSend protocol and device name.
+    fn settings_protocol(&self, p: &ui::Palette, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        let toggle_localsend = cx.listener(|this, _, _window, cx| {
+            this.toggle_localsend(cx);
+        });
+        let toggle_service = cx.listener(|this, _, _window, cx| {
+            this.toggle_service();
+            cx.notify();
+        });
+        let localsend_status = if self.localsend.is_running() {
+            format!(
+                "运行中 · HTTPS 端口 {} · 指纹 {} · 每次接收前确认",
+                self.localsend
+                    .port
+                    .unwrap_or(mc_localsend::protocol::DEFAULT_PORT),
+                &self.localsend.fingerprint[..self.localsend.fingerprint.len().min(12)]
+            )
+        } else if let Some(error) = &self.localsend.error {
+            format!("启动失败：{error}")
+        } else {
+            "未运行 · 开启后在 UDP/TCP 53317 上提供 LocalSend v2 接收与发现".to_owned()
+        };
+        let xiaomi_status = match self.status {
+            Status::Running(port) => format!("运行中 · UDP 端口 {port} · mDNS (_lyra-mdns._udp)"),
+            Status::Stopped => "未运行".to_owned(),
+        };
+        vec![
+            ui::section_header("协议与网络", []),
+            ui::card(
+                "card-protocol",
+                p,
+                [
+                    self.switch_row(
+                        "localsend-discovery",
+                        (
+                            "LocalSend 协议",
+                            "HTTPS 接收服务与局域网组播发现（224.0.0.167:53317）；证书指纹校验，不静默降级",
+                        ),
+                        self.settings.localsend,
+                        p,
+                        toggle_localsend,
+                        cx,
+                    ),
+                    Self::settings_caption(
+                        &localsend_status,
+                        if self.localsend.is_running() {
+                            p.text_secondary
+                        } else if self.localsend.error.is_some() {
+                            p.critical
+                        } else {
+                            p.text_tertiary
+                        },
+                    ),
+                    Self::settings_divider(p),
+                    self.switch_row(
+                        "use-account",
+                        (
+                            "使用小米账号证书",
+                            "关闭后降级为无账号广播（手机端需手动确认接收文件）",
+                        ),
+                        self.settings.use_account,
+                        p,
+                        cx.listener(|this, _, _window, cx| {
+                            this.settings.use_account = !this.settings.use_account;
+                            this.settings.save();
+                            this.restart_service();
+                            cx.notify();
+                        }),
+                        cx,
+                    ),
+                ],
+            ),
+            div().h(px(8.)).into_any_element(),
+            ui::section_header("小米互传", []),
+            ui::card(
+                "card-xiaomi-service",
+                p,
+                [div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(ui::text_row("小米互传接收服务", &xiaomi_status, p))
+                    .child(ui::button(
+                        "settings-toggle-service",
+                        if self.status == Status::Stopped {
+                            "启动"
+                        } else {
+                            "停止"
+                        },
+                        if self.status == Status::Stopped {
+                            ui::ButtonVariant::Accent
+                        } else {
+                            ui::ButtonVariant::Critical
+                        },
+                        p,
+                        toggle_service,
+                    ))
+                    .into_any_element()],
+            ),
+            Self::settings_caption(
+                "LocalSend 与小米互传使用独立的协议栈与端口；同一台设备可能同时出现在两个协议里，雷达会按协议分别标注，不会合并。",
+                p.muted(),
+            ),
+        ]
+    }
+
+    /// Settings → 诊断: service health, logs and decoder checks.
+    fn settings_diagnostics(
+        &self,
+        p: &ui::Palette,
+        cx: &mut Context<Self>,
+    ) -> Vec<gpui::AnyElement> {
+        let refresh_local = cx.listener(|this, _, _window, cx| {
+            if this.localsend.refresh() {
+                this.push_log(LogEntry::info("已广播 LocalSend 设备发现请求"));
+            } else {
+                this.banner = Some(Banner::error("LocalSend 协议未启动"));
+            }
+            cx.notify();
+        });
+        let refresh_xiaomi = cx.listener(|this, _, _window, cx| {
+            if this.service.is_running() && !this.discovering && this.service.discover_strict() {
+                this.strict_peer_refresh = true;
+                this.discovering = true;
+            } else if !this.service.is_running() {
+                this.banner = Some(Banner::error("小米互传服务未启动"));
+            }
+            cx.notify();
+        });
+        let log_path = crate::logger::log_path();
+        let local_detail = if self.localsend.is_running() {
+            format!(
+                "HTTPS 端口 {} · 指纹 {}",
+                self.localsend
+                    .port
+                    .unwrap_or(mc_localsend::protocol::DEFAULT_PORT),
+                self.localsend.fingerprint
+            )
+        } else {
+            "未运行".to_owned()
+        };
+        let xiaomi_detail = match self.status {
+            Status::Running(port) => format!(
+                "UDP 端口 {port} · DID {}",
+                if self.did.is_empty() {
+                    "—"
+                } else {
+                    &self.did
+                }
+            ),
+            Status::Stopped => "未运行".to_owned(),
+        };
+        vec![
+            ui::section_header("网络诊断", []),
+            ui::card(
+                "card-diagnostics-net",
+                p,
+                [
+                    ui::text_row("小米互传", &xiaomi_detail, p),
+                    Self::settings_divider(p),
+                    ui::text_row("LocalSend", &local_detail, p),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(8.))
+                        .child(ui::button(
+                            "settings-xiaomi-refresh",
+                            "刷新小米设备",
+                            ui::ButtonVariant::Standard,
+                            p,
+                            refresh_xiaomi,
+                        ))
+                        .child(ui::button(
+                            "settings-localsend-refresh",
+                            "广播 LocalSend 设备",
+                            ui::ButtonVariant::Standard,
+                            p,
+                            refresh_local,
+                        ))
+                        .into_any_element(),
+                    Self::settings_caption(
+                        "若局域网无法发现设备：确认 Windows 防火墙已放行专用网络，并检查路由器是否开启组播；也可在设备雷达页输入 IP:端口 手动探测。",
+                        p.muted(),
+                    ),
+                ],
+            ),
+            div().h(px(8.)).into_any_element(),
+            ui::section_header("日志与解码", []),
+            ui::card(
+                "card-diagnostics-logs",
+                p,
+                [
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(Self::settings_caption(
+                            &log_path.to_string_lossy(),
+                            p.text_secondary,
+                        ))
+                        .child(ui::hyperlink_button(
+                            SharedString::from("settings-open-log"),
+                            Some(ui::Icon::DocumentText),
+                            "打开日志文件",
+                            true,
+                            p,
+                            cx.listener(|_, _, _, _| {
+                                let path = crate::logger::ensure_exists();
+                                let parent = path
+                                    .parent()
+                                    .map_or_else(std::env::temp_dir, std::path::Path::to_path_buf);
+                                crate::tray::reveal_in_explorer(&path, &parent);
+                            }),
+                        ))
+                        .into_any_element(),
+                    Self::settings_divider(p),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(ui::text_row(
+                            "HEVC 解码器",
+                            "投屏与相机使用系统 HEVC 扩展解码",
+                            p,
+                        ))
+                        .child(ui::button(
+                            "settings-hevc-check",
+                            "检测 HEVC",
+                            ui::ButtonVariant::Standard,
+                            p,
+                            cx.listener(|this, _, _, cx| {
+                                let ok = this.check_hevc_and_warn(cx);
+                                this.push_log(if ok {
+                                    LogEntry::success("HEVC 解码器可用")
+                                } else {
+                                    LogEntry::warn("未检测到 HEVC 解码器")
+                                });
+                            }),
+                        ))
+                        .into_any_element(),
+                ],
+            ),
+        ]
+    }
+
+    /// Settings → 接收与悬浮岛.
+    fn settings_receive(&self, p: &ui::Palette, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
         let pick_inbox = cx.listener(|_this, _, _window, _cx| {
             if !SERVICE_ENABLED.load(Ordering::SeqCst) {
                 return; // headless tests must not open a native dialog
@@ -4093,22 +6196,89 @@ impl RootView {
             this.open_inbox();
             cx.notify();
         });
-        let toggle_launch = cx.listener(|this, _, _window, cx| {
-            this.set_launch_at_login(!this.settings.launch_at_login);
-            cx.notify();
-        });
-        let toggle_notif = cx.listener(|this, _, _window, cx| {
-            this.toggle_notification_sync();
-            cx.notify();
-        });
-        let open_config = cx.listener(|this, _, _window, cx| {
-            this.open_notification_config();
-            cx.notify();
-        });
-        let reload_config = cx.listener(|this, _, _window, cx| {
-            this.reload_notification_config();
-            cx.notify();
-        });
+        vec![
+            ui::section_header("接收与悬浮岛", []),
+            ui::card(
+                "card-inbox",
+                p,
+                [
+                    Self::settings_heading("接收目录"),
+                    Self::settings_caption(
+                        "小米互传与 LocalSend 接收的文件都会保存到这里。",
+                        p.text_secondary,
+                    ),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().flex_1().min_w(px(0.)).child(ui::text_field(
+                            &self.settings.inbox_dir().to_string_lossy(),
+                            p,
+                        )))
+                        .child(ui::button(
+                            "inbox-pick",
+                            "更改…",
+                            ui::ButtonVariant::Standard,
+                            p,
+                            pick_inbox,
+                        ))
+                        .into_any_element(),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .child(ui::hyperlink_button(
+                            SharedString::from("settings-open-inbox"),
+                            Some(ui::Icon::FolderOpen),
+                            "打开接收目录",
+                            true,
+                            p,
+                            open_inbox,
+                        ))
+                        .into_any_element(),
+                ],
+            ),
+            div().h(px(8.)).into_any_element(),
+            ui::card(
+                "card-receive-policy",
+                p,
+                [
+                    Self::settings_heading("接收策略"),
+                    Self::settings_caption(
+                        "LocalSend：每次接收前在「文件传输」页确认；文件名净化并防目录穿越；同名文件自动重命名；临时文件校验完成后原子提交；HTTPS 证书指纹不匹配时中止，不会静默降级。",
+                        p.text_secondary,
+                    ),
+                    Self::settings_divider(p),
+                    self.switch_row(
+                        "drop-shelf",
+                        (
+                            "全局拖拽快传小窗",
+                            "从资源管理器拖起文件或文件夹时置顶弹出快传接收框；松开仅暂存路径，不自动发送",
+                        ),
+                        self.settings.drop_shelf_enabled,
+                        p,
+                        cx.listener(|this, _, _window, cx| {
+                            this.settings.drop_shelf_enabled = !this.settings.drop_shelf_enabled;
+                            this.settings.save();
+                            crate::tray::set_drop_shelf_enabled(this.settings.drop_shelf_enabled);
+                            cx.notify();
+                        }),
+                        cx,
+                    ),
+                    Self::settings_divider(p),
+                    Self::settings_heading("悬浮岛显示"),
+                    Self::settings_caption(
+                        "托盘拖拽入口固定在工作区右下角；完成提示保留 8 秒，取消或失败后立即恢复为空闲状态。",
+                        p.text_secondary,
+                    ),
+                ],
+            ),
+        ]
+    }
+
+    /// Settings → 关于: version, update check and links.
+    fn settings_about(&self, p: &ui::Palette, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
         let open_repo = cx.listener(|_this, _, _window, _cx| {
             Self::open_external(REPO_URL);
         });
@@ -4125,556 +6295,93 @@ impl RootView {
                 Self::open_external(url);
             }
         });
-
-        let caption = |text: &str, colour| {
-            div()
-                .text_size(px(ui::CAPTION.size))
-                .line_height(px(ui::CAPTION.line))
-                .text_color(argb(colour))
-                .child(text.to_owned())
-                .into_any_element()
+        let (update_text, update_colour) = match &self.update_state {
+            UpdateState::Idle => ("自动检查 GitHub 最新 Release".to_owned(), p.text_secondary),
+            UpdateState::Checking => ("正在检查更新…".to_owned(), p.text_secondary),
+            UpdateState::UpToDate(tag) => (format!("已是最新版本（{tag}）"), p.text_secondary),
+            UpdateState::Available { version, .. } => {
+                (format!("发现新版本 {version}"), p.accent_text)
+            }
+            UpdateState::Failed(error) => (format!("检查更新失败：{error}"), p.critical),
         };
-        let heading = |text: &str| {
+        let mut about: Vec<gpui::AnyElement> = vec![
             div()
-                .text_size(px(ui::BODY.size))
-                .line_height(px(ui::BODY.line))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child(text.to_owned())
-                .into_any_element()
-        };
-        let divider = || {
-            div()
-                .h(px(1.))
-                .w_full()
-                .bg(argb(p.divider))
-                .into_any_element()
-        };
-        let notif_on = self.settings.notification_sync;
-
-        self.scroll_page(
-            "settings-scroll",
-            vec![
-                ui::section_header("常规", []),
-                ui::card(
-                    "card-name",
-                    p,
-                    [
-                        heading("本机广播名称"),
-                        caption(
-                            "用于局域网广播与投屏虚拟屏标题（修改后立即重启服务生效）。",
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(12.))
+                .child(ui::brand_logo("about-logo", 40.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(Self::settings_heading("MILocalConnect"))
+                        .child(Self::settings_caption(
+                            &format!(
+                                "版本 {} · 非官方的跨平台互操作客户端",
+                                env!("CARGO_PKG_VERSION")
+                            ),
                             p.text_secondary,
-                        ),
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(div().flex_1().min_w(px(0.)).child(self.device_name_input.clone()))
-                            .child(ui::button(
-                                "save-device-name",
-                                "保存",
-                                ui::ButtonVariant::Standard,
-                                p,
-                                cx.listener(|this, _, _window, cx| {
-                                    let val = this.device_name_input.read(cx).text().to_owned();
-                                    this.apply_device_name(val, cx);
-                                }),
-                            ))
-                            .into_any_element(),
-                    ],
-                ),
-                ui::card(
-                    "card-inbox",
+                        )),
+                )
+                .child(ui::hyperlink_button(
+                    SharedString::from("about-repo"),
+                    None,
+                    "GitHub",
+                    true,
                     p,
-                    [
-                        heading("接收目录"),
-                        caption("手机发来的文件会自动保存到这里。", p.text_secondary),
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(div().flex_1().min_w(px(0.)).child(ui::text_field(
-                                &self.settings.inbox_dir().to_string_lossy(),
-                                p,
-                            )))
-                            // Fit, not Grow: a secondary action should not take half
-                            // the row away from the path it acts on.
-                            .child(ui::button(
-                                "inbox-pick",
-                                "更改…",
-                                ui::ButtonVariant::Standard,
-                                p,
-                                pick_inbox,
-                            ))
-                            .into_any_element(),
-                        div()
-                            .flex()
-                            .flex_row()
-                            .justify_end()
-                            .child(ui::hyperlink_button(
-                                SharedString::from("settings-open-inbox"),
-                                Some(ui::Icon::FolderOpen),
-                                "打开接收目录",
-                                true,
-                                p,
-                                open_inbox,
-                            ))
-                            .into_any_element(),
-                    ],
-                ),
-                div().h(px(4.)).into_any_element(),
-                ui::section_header("服务与通知", []),
-                ui::card(
-                    "card-service",
-                    p,
-                    [
-                        self.switch_row(
-                            "launch-at-login",
-                            (
-                                "登录时自动启动",
-                                "登录 Windows 时在后台启动 MILocalConnect（写入当前用户的启动项）",
-                            ),
-                            self.settings.launch_at_login,
-                            p,
-                            toggle_launch,
-                            cx,
-                        ),
-                        divider(),
-                        self.switch_row(
-                            "autostart",
-                            (
-                                "启动时自动开启接收服务",
-                                "MILocalConnect 启动后立即广播并接收，不必再点「启动」",
-                            ),
-                            self.settings.autostart_service,
-                            p,
-                            cx.listener(|this, _, _window, cx| {
-                                this.settings.autostart_service = !this.settings.autostart_service;
-                                this.settings.save();
-                                cx.notify();
-                            }),
-                            cx,
-                        ),
-                        divider(),
-                        self.switch_row(
-                            "notif-sync",
-                            (
-                                "同步手机锁屏通知",
-                                "同账号手机锁屏时收到的通知，以 Windows 通知显示（手机需确认授权）",
-                            ),
-                            notif_on,
-                            p,
-                            toggle_notif,
-                            cx,
-                        ),
-                        caption(
-                            &self.notification_sync.summary(),
-                            if notif_on {
-                                p.text_secondary
-                            } else {
-                                p.text_tertiary
-                            },
-                        ),
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(4.))
-                            .child(ui::hyperlink_button(
-                                SharedString::from("notif-open-config"),
-                                Some(ui::Icon::FolderOpen),
-                                "打开订阅名单 (JSON)",
-                                true,
-                                p,
-                                open_config,
-                            ))
-                            .child(ui::hyperlink_button(
-                                SharedString::from("notif-reload"),
-                                Some(ui::Icon::ArrowClockwise),
-                                "重新加载名单",
-                                true,
-                                p,
-                                reload_config,
-                            ))
-                            .into_any_element(),
-                    ]
-                    .into_iter()
-                    .chain(self.notif_permission.warning().map(|warn| {
-                        div()
-                            .p(px(8.))
-                            .rounded(px(4.))
-                            .bg(argb(p.caution_bg))
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .child(caption(warn, p.caution))
-                            .child(ui::hyperlink_button(
-                                SharedString::from("open-win-notif-settings"),
-                                None,
-                                "打开 Windows 通知设置",
-                                true,
-                                p,
-                                cx.listener(|_, _, _, _| {
-                                    Self::open_external("ms-settings:notifications");
-                                }),
-                            ))
-                            .into_any_element()
-                    }))
-                    .chain([
-                        divider(),
-                        self.switch_row(
-                            "drop-shelf",
-                            (
-                                "全局拖拽快传小窗",
-                                "从资源管理器拖起文件或文件夹时固定在右下角置顶弹出快传接收框",
-                            ),
-                            self.settings.drop_shelf_enabled,
-                            p,
-                            cx.listener(|this, _, _window, cx| {
-                                this.settings.drop_shelf_enabled =
-                                    !this.settings.drop_shelf_enabled;
-                                this.settings.save();
-                                crate::tray::set_drop_shelf_enabled(
-                                    this.settings.drop_shelf_enabled,
-                                );
-                                cx.notify();
-                            }),
-                            cx,
-                        ),
-                        divider(),
-                        self.switch_row(
-                            "hide-panel-on-blur",
-                            (
-                                "点击主面板外自动收起",
-                                "关闭后，切换到其他窗口或桌面时主面板保持显示，需手动关闭",
-                            ),
-                            self.settings.hide_panel_on_blur,
-                            p,
-                            cx.listener(|this, _, _window, cx| {
-                                this.settings.hide_panel_on_blur =
-                                    !this.settings.hide_panel_on_blur;
-                                this.auto_close_at = None;
-                                this.settings.save();
-                                cx.notify();
-                            }),
-                            cx,
-                        ),
-                        divider(),
-                        self.switch_row(
-                            "use-account",
-                            (
-                                "使用小米账号证书",
-                                "关闭后降级为无账号广播（手机端需手动确认接收文件）",
-                            ),
-                            self.settings.use_account,
-                            p,
-                            cx.listener(|this, _, _window, cx| {
-                                this.settings.use_account = !this.settings.use_account;
-                                this.settings.save();
-                                this.restart_service();
-                                cx.notify();
-                            }),
-                            cx,
-                        ),
-                    ])
-                    .collect::<Vec<_>>(),
-                ),
-                div().h(px(4.)).into_any_element(),
-                ui::section_header("投屏与安全", []),
-                ui::card(
-                    "card-mirror-prefs",
-                    p,
-                    [
-                        self.switch_row(
-                            "windows-hello-unlock",
-                            (
-                                "跨端 Windows Hello 解锁",
-                                "手机锁屏开启投屏时，使用本机 Windows Hello 与独立 RSA-2048 密钥远程解锁",
-                            ),
-                            self.settings.windows_hello_unlock,
-                            p,
-                            cx.listener(|this, _, _window, cx| {
-                                this.settings.windows_hello_unlock =
-                                    !this.settings.windows_hello_unlock;
-                                this.settings.save();
-                                let pub_hex = this.settings.windows_hello_unlock.then(|| {
-                                    crate::trust::load_public_key_hex(
-                                        &crate::trust::default_key_path(),
-                                    )
-                                }).flatten();
-                                let avail = this.settings.windows_hello_unlock
-                                    && crate::trust::is_windows_hello_available();
-                                let _ = this.service.update_trust_capability(pub_hex, avail);
-                                cx.notify();
-                            }),
-                            cx,
-                        ),
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.))
-                            .child(caption(
-                                if crate::trust::load_public_key_hex(
-                                    &crate::trust::default_key_path(),
-                                )
-                                .is_some()
-                                {
-                                    "本机已生成跨端解锁密钥"
-                                } else {
-                                    "尚未绑定，首次锁屏投屏时将自动生成"
-                                },
-                                p.text_secondary,
-                            ))
-                            .child(ui::hyperlink_button(
-                                SharedString::from("reset-trust-key"),
-                                None,
-                                "重置绑定",
-                                true,
-                                p,
-                                cx.listener(|this, _, _window, cx| {
-                                    crate::trust::reset_key(&crate::trust::default_key_path());
-                                    let _ = this.service.update_trust_capability(None, false);
-                                    this.push_log(LogEntry::info("已重置跨端解锁密钥绑定"));
-                                    cx.notify();
-                                }),
-                            ))
-                            .into_any_element(),
-                        divider(),
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .child(heading("妙享桌面滚轮速度"))
-                            .child(caption(
-                                "每个鼠标滚轮刻度在手机画面中移动的像素数（1–1024，默认 96；触控板不受影响）",
-                                p.text_secondary,
-                            ))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .child(self.mirror_wheel_input.clone()),
-                                    )
-                                    .child(ui::button(
-                                        "save-mirror-wheel",
-                                        "保存",
-                                        ui::ButtonVariant::Standard,
-                                        p,
-                                        cx.listener(|this, _, _window, cx| {
-                                            let raw =
-                                                this.mirror_wheel_input.read(cx).text().to_owned();
-                                            this.apply_mirror_wheel_input(raw, cx);
-                                        }),
-                                    )),
-                            )
-                            .into_any_element(),
-                        divider(),
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .child(heading("妙享桌面默认音量"))
-                            .child(caption(
-                                &format!(
-                                    "本机播放音量百分比，仅控制本机音量，不改变手机媒体音量（0–100，默认 {}）",
-                                    mirror_volume_percent(crate::settings::DEFAULT_MIRROR_VOLUME)
-                                ),
-                                p.text_secondary,
-                            ))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .child(self.mirror_volume_input.clone()),
-                                    )
-                                    .child(ui::button(
-                                        "save-mirror-volume",
-                                        "保存",
-                                        ui::ButtonVariant::Standard,
-                                        p,
-                                        cx.listener(|this, _, _window, cx| {
-                                            let raw =
-                                                this.mirror_volume_input.read(cx).text().to_owned();
-                                            this.apply_mirror_volume_input(raw, cx);
-                                        }),
-                                    )),
-                            )
-                            .into_any_element(),
-                        divider(),
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(heading("独立应用显示密度"))
-                                    .child(caption(
-                                        "打开手机独立应用窗口时的默认虚拟分辨率档位",
-                                        p.text_secondary,
-                                    )),
-                            )
-                            .child(ui::button(
-                                "mirror-default-scale",
-                                match self.current_app_display_scale() {
-                                    AppDisplayScale::Native => "省电 2×",
-                                    AppDisplayScale::Tablet => "均衡 3×",
-                                    AppDisplayScale::Compact => "高清 3.6×",
-                                    AppDisplayScale::HighRes => "超紧凑 4×",
-                                },
-                                ui::ButtonVariant::Standard,
-                                p,
-                                cx.listener(|this, _, _window, cx| {
-                                    let next = match this.current_app_display_scale() {
-                                        AppDisplayScale::Native => AppDisplayScale::Tablet,
-                                        AppDisplayScale::Tablet => AppDisplayScale::Compact,
-                                        AppDisplayScale::Compact => AppDisplayScale::HighRes,
-                                        AppDisplayScale::HighRes => AppDisplayScale::Native,
-                                    };
-                                    this.settings.app_display_scale = next.as_str().to_owned();
-                                    this.settings.save();
-                                    cx.notify();
-                                }),
-                            ))
-                            .into_any_element(),
-                        divider(),
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(caption(
-                                &crate::logger::log_path().to_string_lossy(),
-                                p.text_secondary,
-                            ))
-                            .child(ui::hyperlink_button(
-                                SharedString::from("settings-open-log"),
-                                Some(ui::Icon::DocumentText),
-                                "打开日志文件",
-                                true,
-                                p,
-                                cx.listener(|_, _, _, _| {
-                                    let path = crate::logger::ensure_exists();
-                                    let parent = path
-                                        .parent()
-                                        .map_or_else(std::env::temp_dir, std::path::Path::to_path_buf);
-                                    crate::tray::reveal_in_explorer(&path, &parent);
-                                }),
-                            ))
-                            .into_any_element(),
-                    ],
-                ),
-                div().h(px(4.)).into_any_element(),
-                ui::section_header("关于", []),
-                {
-                    let (update_text, update_colour) = match &self.update_state {
-                        UpdateState::Idle => {
-                            ("自动检查 GitHub 最新 Release".to_owned(), p.text_secondary)
-                        }
-                        UpdateState::Checking => ("正在检查更新…".to_owned(), p.text_secondary),
-                        UpdateState::UpToDate(tag) => {
-                            (format!("已是最新版本（{tag}）"), p.text_secondary)
-                        }
-                        UpdateState::Available { version, .. } => {
-                            (format!("发现新版本 {version}"), p.accent_text)
-                        }
-                        UpdateState::Failed(error) => {
-                            (format!("检查更新失败：{error}"), p.critical)
-                        }
-                    };
-                    let mut about: Vec<gpui::AnyElement> = vec![
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(12.))
-                            .child(ui::brand_logo("about-logo", 40.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.))
-                                    .child(heading("MILocalConnect"))
-                                    .child(caption(
-                                        &format!(
-                                            "版本 {} · 非官方的跨平台互操作客户端",
-                                            env!("CARGO_PKG_VERSION")
-                                        ),
-                                        p.text_secondary,
-                                    )),
-                            )
-                            .child(ui::hyperlink_button(
-                                SharedString::from("about-repo"),
-                                None,
-                                "GitHub",
-                                true,
-                                p,
-                                open_repo,
-                            ))
-                            .into_any_element(),
-                    ];
-                    about.push(
-                        div()
-                            .h(px(1.))
-                            .w_full()
-                            .bg(argb(p.divider))
-                            .into_any_element(),
-                    );
-                    let mut actions =
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(ui::button(
-                                "check-updates",
-                                if matches!(self.update_state, UpdateState::Checking) {
-                                    "检查中…"
-                                } else {
-                                    "检查更新"
-                                },
-                                ui::ButtonVariant::Standard,
-                                p,
-                                check_update,
-                            ));
-                    if matches!(self.update_state, UpdateState::Available { .. }) {
-                        actions = actions.child(ui::hyperlink_button(
-                            SharedString::from("open-update"),
-                            Some(ui::Icon::ArrowDownload),
-                            "打开下载页",
-                            true,
-                            p,
-                            open_release,
-                        ));
-                    }
-                    about.push(actions.into_any_element());
-                    about.push(caption(&update_text, update_colour));
-                    ui::card("card-about", p, about)
+                    open_repo,
+                ))
+                .into_any_element(),
+            Self::settings_divider(p),
+        ];
+        let mut actions = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .child(ui::button(
+                "check-updates",
+                if matches!(self.update_state, UpdateState::Checking) {
+                    "检查中…"
+                } else {
+                    "检查更新"
                 },
-            ],
-            None,
-            p,
-            cx,
-        )
+                ui::ButtonVariant::Standard,
+                p,
+                check_update,
+            ));
+        if matches!(self.update_state, UpdateState::Available { .. }) {
+            actions = actions.child(ui::hyperlink_button(
+                SharedString::from("open-update"),
+                Some(ui::Icon::ArrowDownload),
+                "打开下载页",
+                true,
+                p,
+                open_release,
+            ));
+        }
+        about.push(actions.into_any_element());
+        about.push(Self::settings_caption(&update_text, update_colour));
+        vec![
+            ui::section_header("关于", []),
+            ui::card("card-about", p, about),
+            div().h(px(8.)).into_any_element(),
+            ui::card(
+                "card-licenses",
+                p,
+                [
+                    Self::settings_heading("协议与致谢"),
+                    Self::settings_caption(
+                        "LocalSend 兼容层按公开的 LocalSend Protocol v2.2 独立实现，设备间默认使用 HTTPS 与证书指纹钉扎；不包含任何厂商二进制或私有资源。",
+                        p.text_secondary,
+                    ),
+                ],
+            ),
+        ]
     }
 
     /// The persistent scroll handle for a page.
@@ -5150,20 +6857,7 @@ impl Render for RootView {
         }
 
         let on_select = cx.listener(|this, index: &u8, _window, cx| {
-            let next = match index {
-                1 => Tab::Clipboard,
-                2 => Tab::Account,
-                3 => Tab::Settings,
-                _ => Tab::Share,
-            };
-            if next != this.tab {
-                // Remember where the indicator slides from, and bump the
-                // epoch so the page fade restarts for the new tab.
-                this.tab_previous = this.tab;
-                this.tab = next;
-                this.tab_epoch = this.tab_epoch.wrapping_add(1);
-            }
-            cx.notify();
+            this.switch_tab(Tab::from_index(*index), cx);
         });
         let dismiss_banner = cx.listener(|this, _, _window, cx| {
             this.banner = None;
@@ -5196,8 +6890,13 @@ impl Render for RootView {
             .flex()
             .flex_col()
             .child(match self.tab {
+                Tab::Overview => self.render_overview(p, cx),
                 Tab::Share => self.render_share(p, cx),
+                Tab::Transfers => self.render_transfers(p, cx),
                 Tab::Clipboard => self.render_clipboard(p, cx),
+                Tab::Notifications => self.render_notifications(p, cx),
+                Tab::Desktop => self.render_desktop(p, cx),
+                Tab::Camera => self.render_camera(p, cx),
                 Tab::Account => self.render_account(p, cx),
                 Tab::Settings => self.render_settings(p, cx),
             });
@@ -5228,18 +6927,14 @@ impl Render for RootView {
                 })) as ui::ClickHandler;
                 (label.as_str(), handler)
             });
-            div()
-                .px(px(ui::PAGE_PAD))
-                .pt(px(4.))
-                .pb(px(4.))
-                .child(ui::info_bar(
-                    banner.severity,
-                    banner.title.as_deref(),
-                    &banner.message,
-                    action,
-                    p,
-                    dismiss_banner,
-                ))
+            div().px(px(24.)).pt(px(8.)).child(ui::info_bar(
+                banner.severity,
+                banner.title.as_deref(),
+                &banner.message,
+                action,
+                p,
+                dismiss_banner,
+            ))
         });
 
         // The log tooltip floats over the panel as a Win11 flyout: an absolute
@@ -5252,39 +6947,85 @@ impl Render for RootView {
         };
 
         let reveal = self.reveal_state();
-        let root = div()
-            .relative()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(argb(p.bg))
-            .text_color(argb(p.text))
-            .child(self.render_titlebar(p, cx))
-            .child(div().h(px(1.)).w_full().flex_shrink_0().bg(argb(p.divider)))
-            .child(
-                div()
-                    .px(px(ui::PAGE_PAD))
-                    .pt(px(10.))
-                    .child(self.render_header(p, cx)),
-            )
-            // The tab strip's 48px pane already carries the breathing room an
-            // extra margin would double.
-            .child(div().px(px(ui::PAGE_PAD)).child(ui::segmented(
-                self.tab.index(),
-                self.tab_previous.index(),
-                p,
-                move |index, window, cx| on_select(&index, window, cx),
-            )))
-            .children(banner)
-            .child(content)
-            .child(ui::status_bar(
-                env!("CARGO_PKG_VERSION"),
-                self.log_open,
-                p,
-                toggle_log,
-                quit,
-            ))
-            .children(log_overlay);
+        let titlebar = self.render_titlebar(p, cx);
+        let root =
+            div()
+                .relative()
+                .size_full()
+                .flex()
+                .flex_col()
+                .bg(argb(p.bg))
+                .text_color(argb(p.text))
+                .child(titlebar)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .flex()
+                        .flex_row()
+                        .child(
+                            div()
+                                .w(px(228.0))
+                                .h_full()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(10.0))
+                                        .px(px(16.0))
+                                        .pt(px(8.0))
+                                        .pb(px(12.0))
+                                        .child(ui::brand_logo("nav-brand", 28.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(15.0))
+                                                .line_height(px(20.0))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .child("MILocalConnect"),
+                                        ),
+                                )
+                                .child(div().px(px(10.0)).flex_1().min_h(px(0.)).child(
+                                    ui::segmented(
+                                        self.tab.index(),
+                                        self.tab_previous.index(),
+                                        p,
+                                        move |index, window, cx| on_select(&index, window, cx),
+                                    ),
+                                ))
+                                .child(ui::status_bar(
+                                    env!("CARGO_PKG_VERSION"),
+                                    self.log_open,
+                                    p,
+                                    toggle_log,
+                                    quit,
+                                )),
+                        )
+                        .child(
+                            div().flex_1().min_w(px(0.)).h_full().p(px(8.0)).child(
+                                div()
+                                    .size_full()
+                                    .flex()
+                                    .flex_col()
+                                    .rounded(px(12.0))
+                                    .border_1()
+                                    .border_color(argb(p.design_stroke()))
+                                    .bg(argb(p.surface()))
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .px(px(24.0))
+                                            .pt(px(16.0))
+                                            .child(self.render_header(p, cx)),
+                                    )
+                                    .children(banner)
+                                    .child(content),
+                            ),
+                        ),
+                )
+                .children(log_overlay);
         Self::animate_reveal(root, reveal)
     }
 }
@@ -5481,14 +7222,19 @@ mod headless {
             self.draw();
         }
 
-        /// Switches to a tab by clicking its header, as a user would.
+        /// Switches to a tab by clicking its navigation item, as a user would.
+        ///
+        /// `Tab::Account` has no navigation item of its own: it is the
+        /// 「账号」sub-page of Settings.
         fn open_tab(&mut self, tab: Tab) {
-            self.click(match tab {
-                Tab::Share => "seg-0",
-                Tab::Clipboard => "seg-1",
-                Tab::Account => "seg-2",
-                Tab::Settings => "seg-3",
-            });
+            if tab == Tab::Account {
+                self.open_tab(Tab::Settings);
+                self.click(settings_tab_selector(SettingsSection::Account));
+                assert!(self.find(page_selector(Tab::Settings)).is_some());
+                return;
+            }
+            let selector: &'static str = Box::leak(format!("seg-{}", tab.index()).into_boxed_str());
+            self.click(selector);
             assert_eq!(self.read(RootView::current_tab), tab);
             // Positive check only: the selector map is never pruned between
             // frames, so an absent element can only be inferred from geometry.
@@ -5502,6 +7248,11 @@ mod headless {
     /// Selector of the content area while `tab` is showing.
     fn page_selector(tab: Tab) -> &'static str {
         Box::leak(format!("page-{tab:?}").into_boxed_str())
+    }
+
+    /// Selector of one Settings sub-page tab.
+    fn settings_tab_selector(section: SettingsSection) -> &'static str {
+        Box::leak(format!("settings-tab-{}", section.key()).into_boxed_str())
     }
 
     fn close(a: f32, b: f32) -> bool {
@@ -5532,108 +7283,106 @@ mod headless {
         left(b) + width(b)
     }
 
-    /// Titlebar (32) + divider (1) + header padding (10) + header row (40).
-    const HEADER_BOTTOM: f32 = ui::TITLEBAR_H + 1.0 + 10.0 + 40.0;
-    /// Plus the 48px tab strip.
-    const TABS_BOTTOM: f32 = HEADER_BOTTOM + ui::NAV_PANE_H;
-    /// The 36px status bar sits at the bottom of the panel.
-    const CONTENT_W: f32 = ui::PANEL_W - 2.0 * ui::PAGE_PAD;
+    /// Design frame: a 228px sidebar (brand row + 8 navigation items + 36px
+    /// status bar) beside an 892px column whose 8px margin holds the rounded
+    /// content card.
+    const NAV_W: f32 = 228.0;
+    const CARD_MARGIN: f32 = 8.0;
+    const CONTENT_PAD: f32 = 24.0;
+    const CONTENT_LEFT: f32 = NAV_W + CARD_MARGIN + 1.0 + CONTENT_PAD;
+    const CONTENT_W: f32 = ui::PANEL_W - NAV_W - 2.0 * CARD_MARGIN - 2.0 - 2.0 * CONTENT_PAD;
 
     /// Everything that must hold on every page in every state.
     fn assert_fixed_frame(panel: &mut Panel) {
-        let logo = panel.bounds("brand-logo");
+        let logo = panel.bounds("nav-brand");
         assert!(
-            close(width(logo), 40.0) && close(height(logo), 40.0),
+            close(width(logo), 28.0) && close(height(logo), 28.0),
             "{logo:?}"
         );
-        assert!(close(left(logo), ui::PAGE_PAD), "logo {logo:?}");
+        assert!(
+            close(left(logo), 16.0) && close(top(logo), ui::TITLEBAR_H + 8.0),
+            "logo {logo:?}"
+        );
+
+        let heading = panel.bounds("page-heading");
+        assert!(
+            close(left(heading), CONTENT_LEFT)
+                && close(top(heading), ui::TITLEBAR_H + CARD_MARGIN + 1.0 + 16.0),
+            "page heading {heading:?}"
+        );
 
         let action = panel.bounds("header-action");
         assert!(close(height(action), 32.0), "{action:?}");
         assert!(width(action) >= 48.0 - 0.6, "{action:?}");
         assert!(
-            close(right(action), ui::PANEL_W - ui::PAGE_PAD),
+            close(right(action), ui::PANEL_W - CARD_MARGIN - 1.0 - CONTENT_PAD),
             "{action:?}"
         );
-        // The button is vertically centred on the 40px header row.
+        // The button is vertically centred on the header row.
         assert!(
-            close(top(logo) + 20.0, top(action) + 16.0),
-            "{logo:?} vs {action:?}"
+            close(top(action) + 16.0, top(heading) + 28.0),
+            "{heading:?} vs {action:?}"
         );
 
-        for index in 0_u8..4 {
-            let tab = panel.bounds(match index {
-                0 => "seg-0",
-                1 => "seg-1",
-                2 => "seg-2",
-                _ => "seg-3",
-            });
+        for index in 0_u8..8 {
+            let tab = panel.bounds(tab_selector(index));
             assert!(
-                close(width(tab), ui::nav_item_width()) && close(height(tab), 40.0),
+                close(width(tab), ui::nav_item_width()) && close(height(tab), ui::NAV_ITEM_H),
                 "{tab:?}"
             );
             assert!(
-                close(
-                    left(tab),
-                    ui::PAGE_PAD + ui::nav_item_width() * f32::from(index)
-                ) && close(top(tab), HEADER_BOTTOM),
-                "{tab:?}"
+                close(left(tab), 10.0)
+                    && close(top(tab), ui::TITLEBAR_H + 48.0 + 44.0 * f32::from(index)),
+                "seg-{index} {tab:?}"
             );
         }
 
         let bar = panel.bounds("status-bar");
         assert!(
-            close(height(bar), 36.0)
-                && close(width(bar), ui::PANEL_W)
+            close(height(bar), ui::STATUS_BAR_H)
+                && close(width(bar), NAV_W)
                 && close(left(bar), 0.0)
                 && close(bottom(bar), ui::PANEL_H),
             "{bar:?}"
         );
     }
 
-    fn assert_page_between(panel: &mut Panel, tab: Tab, expected_top: f32, expected_bottom: f32) {
+    /// The page body fills the content card below its heading (and below the
+    /// banner when one is showing).
+    fn assert_page_fills_card(panel: &mut Panel, tab: Tab) {
         let page = panel.bounds(page_selector(tab));
         assert!(
-            close(top(page), expected_top) && close(bottom(page), expected_bottom),
-            "page {page:?}, expected {expected_top}..{expected_bottom}"
+            close(left(page), NAV_W + CARD_MARGIN + 1.0)
+                && close(right(page), ui::PANEL_W - CARD_MARGIN - 1.0)
+                && close(bottom(page), ui::PANEL_H - CARD_MARGIN - 1.0),
+            "page {page:?}"
+        );
+        let has_banner = panel.read(|view| view.banner.is_some());
+        let expected_top = if has_banner {
+            bottom(panel.bounds("info-bar"))
+        } else {
+            bottom(panel.bounds("page-heading"))
+        };
+        assert!(
+            close(top(page), expected_top),
+            "page {page:?} top vs {expected_top}"
         );
     }
 
     fn tab_selector(index: u8) -> &'static str {
-        match index {
-            0 => "seg-0",
-            1 => "seg-1",
-            2 => "seg-2",
-            _ => "seg-3",
-        }
+        Box::leak(format!("seg-{index}").into_boxed_str())
     }
 
-    /// Right after a click the indicator is still sliding (a real-time
-    /// 220ms animation), so only its size and baseline can be checked.
-    fn assert_indicator_on_strip(panel: &mut Panel, index: u8) {
+    /// The 3x28 accented selection bar sits at the left edge of the selected
+    /// sidebar item.
+    fn assert_indicator_on(panel: &mut Panel, index: u8) {
         let tab = panel.bounds(tab_selector(index));
         let indicator = panel.bounds("seg-indicator");
         assert!(
-            close(width(indicator), 16.0) && close(height(indicator), 3.0),
-            "{indicator:?}"
-        );
-        assert!(
-            close(bottom(indicator), bottom(tab)),
-            "{indicator:?} in {tab:?}"
-        );
-    }
-
-    /// The selection indicator sits inside the selected tab, centred, 16x3.
-    fn assert_indicator_under(panel: &mut Panel, index: u8) {
-        let tab = panel.bounds(tab_selector(index));
-        let indicator = panel.bounds("seg-indicator");
-        assert!(
-            close(width(indicator), 16.0) && close(height(indicator), 3.0),
-            "{indicator:?}"
-        );
-        assert!(
-            close(left(indicator) - left(tab), (width(tab) - 16.0) / 2.0)
-                && close(bottom(indicator), bottom(tab)),
+            close(width(indicator), 3.0)
+                && close(height(indicator), 28.0)
+                && close(left(indicator), left(tab))
+                && close(top(indicator), top(tab) + 6.0),
             "{indicator:?} in {tab:?}"
         );
     }
@@ -5642,15 +7391,26 @@ mod headless {
     fn share_page_has_the_fluent_frame() {
         let mut panel = Panel::new(gpui::WindowAppearance::Light);
         assert_fixed_frame(&mut panel);
-        assert_indicator_under(&mut panel, 0);
-        assert_page_between(&mut panel, Tab::Share, TABS_BOTTOM, STATUS_TOP);
+        assert_indicator_on(&mut panel, 1);
+        assert_page_fills_card(&mut panel, Tab::Share);
 
+        let radar = panel.bounds("radar-panel");
+        assert!(
+            close(left(radar), CONTENT_LEFT) && close(width(radar), CONTENT_W),
+            "{radar:?}"
+        );
+        assert!(height(radar) >= 440.0, "{radar:?}");
         let empty = panel.bounds("empty-peers");
-        assert!(close(left(empty), ui::PAGE_PAD) && close(width(empty), CONTENT_W));
-        assert!(height(empty) >= 100.0, "{empty:?}");
+        assert!(
+            close(left(empty), CONTENT_LEFT) && close(width(empty), CONTENT_W),
+            "{empty:?}"
+        );
+        assert!(height(empty) >= 60.0, "{empty:?}");
         let send = panel.bounds("send-box");
         assert!(
-            close(width(send), CONTENT_W) && height(send) >= 84.0,
+            close(width(send), CONTENT_W)
+                && close(left(send), CONTENT_LEFT)
+                && height(send) >= 84.0,
             "{send:?}"
         );
         assert!(top(send) > bottom(empty), "{send:?} below {empty:?}");
@@ -5662,30 +7422,41 @@ mod headless {
     fn clicking_a_tab_header_selects_that_tab() {
         let mut panel = Panel::new(gpui::WindowAppearance::Light);
         panel.open_tab(Tab::Settings);
-        assert!(panel.find("card-service").is_some());
-        assert_indicator_on_strip(&mut panel, 3);
+        assert!(panel.find("save-device-name").is_some());
+        assert_indicator_on(&mut panel, 7);
         panel.open_tab(Tab::Clipboard);
         let card = panel.bounds("card-clipboard");
         assert!(
-            close(left(card), ui::PAGE_PAD) && close(width(card), CONTENT_W),
+            close(left(card), CONTENT_LEFT) && close(width(card), CONTENT_W),
             "clipboard card {card:?}"
         );
         panel.open_tab(Tab::Account);
         let card = panel.bounds("card-account");
         assert!(
-            close(left(card), ui::PAGE_PAD) && close(width(card), CONTENT_W),
+            close(left(card), CONTENT_LEFT) && close(width(card), CONTENT_W),
             "account card {card:?}"
         );
         // The login button is pinned under the scrolling part, above the
-        // status bar, not floating after the card.
+        // card's bottom edge, not floating after the card.
         let login = panel.bounds("login");
+        let account_page = panel.bounds(page_selector(Tab::Settings));
         assert!(
-            close(bottom(login), STATUS_TOP - ui::PAGE_PAD) && close(height(login), 32.0),
+            close(bottom(login), bottom(account_page) - ui::PAGE_PAD) && close(height(login), 32.0),
             "{login:?}"
         );
         panel.open_tab(Tab::Share);
         assert!(panel.find("send-box").is_some());
-        assert_indicator_on_strip(&mut panel, 0);
+        assert_indicator_on(&mut panel, 1);
+        for tab in [
+            Tab::Overview,
+            Tab::Transfers,
+            Tab::Notifications,
+            Tab::Desktop,
+            Tab::Camera,
+        ] {
+            panel.open_tab(tab);
+            assert_page_fills_card(&mut panel, tab);
+        }
     }
 
     fn assert_same_box(a: Bounds<Pixels>, b: Bounds<Pixels>, what: &str) {
@@ -5740,7 +7511,7 @@ mod headless {
     fn log_tooltip_floats_centered_above_the_status_bar() {
         let mut panel = Panel::new(gpui::WindowAppearance::Dark);
         // Closed at rest: the page reaches the status bar, no card.
-        assert_page_between(&mut panel, Tab::Share, TABS_BOTTOM, STATUS_TOP);
+        assert_page_fills_card(&mut panel, Tab::Share);
         assert!(panel.find("log-tooltip").is_none());
 
         panel.click("status-log");
@@ -5763,7 +7534,7 @@ mod headless {
             "the card floats LOG_GAP above the status bar: {tip:?}"
         );
         // It floats over the page: nothing gets pushed up.
-        assert_page_between(&mut panel, Tab::Share, TABS_BOTTOM, STATUS_TOP);
+        assert_page_fills_card(&mut panel, Tab::Share);
         assert_fixed_frame(&mut panel);
         // Clicking inside the card leaves it open.
         panel.click("log-tooltip");
@@ -5780,7 +7551,7 @@ mod headless {
             !panel.read(|view| view.log_open),
             "a click outside the card dismisses it"
         );
-        assert_page_between(&mut panel, Tab::Share, TABS_BOTTOM, STATUS_TOP);
+        assert_page_fills_card(&mut panel, Tab::Share);
 
         // The status bar item toggles: open, then closed (the click on it is
         // not treated as an outside click that would reopen the card).
@@ -5790,13 +7561,13 @@ mod headless {
         assert!(close(height(item), 28.0), "{item:?}");
         panel.click("status-log");
         assert!(!panel.read(|view| view.log_open));
-        assert_page_between(&mut panel, Tab::Share, TABS_BOTTOM, STATUS_TOP);
+        assert_page_fills_card(&mut panel, Tab::Share);
     }
 
     #[test]
     fn banner_pushes_the_page_down_by_its_own_height() {
         let mut panel = Panel::new(gpui::WindowAppearance::Light);
-        assert_page_between(&mut panel, Tab::Share, TABS_BOTTOM, STATUS_TOP);
+        assert_page_fills_card(&mut panel, Tab::Share);
         panel.with(|view, _| {
             view.banner = Some(Banner::transient(
                 "已接收文件",
@@ -5805,16 +7576,16 @@ mod headless {
         });
         let bar = panel.bounds("info-bar");
         assert!(
-            height(bar) >= 48.0 && close(left(bar), ui::PAGE_PAD),
+            height(bar) >= 48.0 && close(left(bar), CONTENT_LEFT),
             "{bar:?}"
         );
         let close_button = panel.bounds("info-bar-close");
         assert!(close(height(close_button), 38.0), "{close_button:?}");
-        // 4px below the bar (its container's bottom padding) before the page.
-        assert_page_between(&mut panel, Tab::Share, bottom(bar) + 4.0, STATUS_TOP);
+        // The page starts right under the banner's container bottom padding.
+        assert_page_fills_card(&mut panel, Tab::Share);
         panel.click("info-bar-close");
         assert!(panel.read(|view| view.banner.is_none()));
-        assert_page_between(&mut panel, Tab::Share, TABS_BOTTOM, STATUS_TOP);
+        assert_page_fills_card(&mut panel, Tab::Share);
     }
 
     /// The send box is the one place files come from: there is no second
@@ -5828,6 +7599,8 @@ mod headless {
             panel.find("pick-files").is_none(),
             "the header must not carry a second pick button"
         );
+        // The send box sits under the radar: scroll it into the viewport.
+        panel.scroll(page_selector(Tab::Share), -30.0);
         let send = panel.bounds("send-box");
         // Hovering the box drives the fade to the accent dashed frame.
         panel
@@ -6095,10 +7868,11 @@ mod headless {
     #[test]
     fn scrollbar_matches_the_win11_geometry() {
         let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        let page_right = ui::PANEL_W - CARD_MARGIN - 1.0;
         // The share page at rest is taller than the panel, so it scrolls.
         let share = panel.bounds("scrollbar-share-scroll");
         assert!(
-            close(right(share), ui::PANEL_W) && close(width(share), ui::SCROLLBAR_W),
+            close(right(share), page_right) && close(width(share), ui::SCROLLBAR_W),
             "{share:?}"
         );
         // The clipboard page fits: no scrollbar.
@@ -6106,21 +7880,23 @@ mod headless {
         assert!(panel.find("scrollbar-clipboard-scroll").is_none());
         panel.open_tab(Tab::Settings);
         let bar = panel.bounds("scrollbar-settings-scroll");
+        let scroll = panel.bounds("settings-scroll");
         let page = panel.bounds(page_selector(Tab::Settings));
         assert!(
             close(width(bar), ui::SCROLLBAR_W)
-                && close(right(bar), ui::PANEL_W)
-                && close(top(bar), top(page))
-                && close(bottom(bar), bottom(page)),
-            "scrollbar {bar:?} on page {page:?}"
+                && close(right(bar), page_right)
+                && close(top(bar), top(scroll))
+                && close(bottom(bar), bottom(scroll))
+                && close(bottom(scroll), bottom(page)),
+            "scrollbar {bar:?} on scroll {scroll:?} page {page:?}"
         );
         let thumb = panel.bounds("scroll-thumb-settings-scroll");
         // Rest: 8px wide and 2px in from the edge — not flush with it.
         assert!(
             close(width(thumb), ui::SCROLLBAR_THUMB_W)
-                && close(right(thumb), ui::PANEL_W - ui::SCROLLBAR_THUMB_INSET)
+                && close(right(thumb), page_right - ui::SCROLLBAR_THUMB_INSET)
                 && height(thumb) >= ui::SCROLLBAR_THUMB_MIN
-                && close(top(thumb), top(page)),
+                && close(top(thumb), top(scroll)),
             "thumb {thumb:?}"
         );
         // Scrolled to the end, the thumb sits flush with the viewport bottom.
@@ -6374,7 +8150,7 @@ mod headless {
         assert_eq!(logs[0].detail, "手机复制的文本");
         let first = panel.bounds("clip-log-0");
         assert!(
-            close(width(first), CONTENT_W) && close(left(first), ui::PAGE_PAD),
+            close(width(first), CONTENT_W) && close(left(first), CONTENT_LEFT),
             "clipboard row {first:?}"
         );
 
@@ -6795,6 +8571,8 @@ mod headless {
             view.status = Status::Running(60562);
         });
         assert!(panel.find("mirror-28DD5FF0").is_some());
+        // The Xiaomi device card sits below the radar panel.
+        panel.scroll(page_selector(Tab::Share), -30.0);
         panel.click("independent-28DD5FF0");
         panel.cx.run_until_parked();
         let (mirror_windows, pending, pickers) = panel.read(|view| {
@@ -6824,19 +8602,16 @@ mod headless {
             view.settings.inbox_dir = Some("C:\\a".to_owned());
         });
         panel.open_tab(Tab::Settings);
-        for key in ["card-name", "card-inbox", "card-service", "card-about"] {
+
+        let card_bounds = |panel: &mut Panel, key: &'static str| {
             let card = panel.bounds(key);
             assert!(
-                close(left(card), ui::PAGE_PAD) && close(width(card), CONTENT_W),
+                close(left(card), CONTENT_LEFT) && close(width(card), CONTENT_W),
                 "{key} {card:?}"
             );
-        }
-        for track in [
-            "launch-at-login-track",
-            "autostart-track",
-            "notif-sync-track",
-        ] {
-            let card = panel.bounds("card-service");
+        };
+        let track_right_edge = |panel: &mut Panel, track: &'static str, card_key: &'static str| {
+            let card = panel.bounds(card_key);
             let track = panel.bounds(track);
             assert!(
                 close(width(track), 40.0) && close(height(track), 20.0),
@@ -6847,18 +8622,32 @@ mod headless {
                 close(right(track), right(card) - 17.0),
                 "{track:?} in {card:?}"
             );
+        };
+
+        // 常规
+        for key in ["card-name", "card-behavior", "card-mirror-prefs"] {
+            card_bounds(&mut panel, key);
         }
-        // The service card sits below the fold: scroll the page to reach its
-        // notification switch, as a user would.
+        for track in [
+            "launch-at-login-track",
+            "autostart-track",
+            "hide-panel-on-blur-track",
+            "windows-hello-unlock-track",
+        ] {
+            track_right_edge(&mut panel, track, "card-behavior");
+        }
         let page = panel.bounds(page_selector(Tab::Settings));
-        assert!(close(bottom(page), STATUS_TOP), "{page:?}");
-        assert!(top(panel.bounds("notif-sync-track")) > bottom(page));
-        panel.scroll(page_selector(Tab::Settings), -5.0);
-        let track = panel.bounds("notif-sync-track");
         assert!(
-            top(track) >= top(page) && bottom(track) <= bottom(page),
-            "switch {track:?} must be inside the page {page:?} after scrolling"
+            close(bottom(page), ui::PANEL_H - CARD_MARGIN - 1.0),
+            "{page:?}"
         );
+        assert!(top(panel.bounds("autostart-track")) <= bottom(page));
+        panel.click("autostart-track");
+        assert!(panel.read(|view| !view.settings.autostart_service));
+
+        // 通知: the sync switch and its state.
+        panel.open_tab(Tab::Notifications);
+        track_right_edge(&mut panel, "notif-sync-track", "card-notif-sync");
         panel.click("notif-sync-track");
         let (enabled, log_tail) = panel.read(|view| {
             (
@@ -6877,12 +8666,35 @@ mod headless {
         );
         panel.click("notif-sync-track");
         assert!(panel.read(|view| !view.settings.notification_sync));
-        panel.click("autostart-track");
-        assert!(panel.read(|view| !view.settings.autostart_service));
         assert!(
             panel.read(|view| view.notification_sync.state == "disabled"),
             "the sync state follows the switch"
         );
+
+        // 协议: LocalSend and Xiaomi service cards.
+        panel.open_tab(Tab::Settings);
+        panel.click("settings-tab-protocol");
+        for key in ["card-protocol", "card-xiaomi-service"] {
+            card_bounds(&mut panel, key);
+        }
+        for track in ["localsend-discovery-track", "use-account-track"] {
+            track_right_edge(&mut panel, track, "card-protocol");
+        }
+
+        // 接收与悬浮岛.
+        panel.click("settings-tab-receive");
+        for key in ["card-inbox", "card-receive-policy"] {
+            card_bounds(&mut panel, key);
+        }
+        track_right_edge(&mut panel, "drop-shelf-track", "card-receive-policy");
+
+        // 关于 and 账号.
+        panel.click("settings-tab-about");
+        for key in ["card-about", "card-licenses"] {
+            card_bounds(&mut panel, key);
+        }
+        panel.open_tab(Tab::Account);
+        card_bounds(&mut panel, "card-account");
     }
 
     #[test]
@@ -7063,6 +8875,7 @@ mod headless {
             };
         });
         panel.open_tab(Tab::Settings);
+        panel.click("settings-tab-about");
         panel.scroll(page_selector(Tab::Settings), -100.0);
         let page = panel.bounds(page_selector(Tab::Settings));
         let card = panel.bounds("card-about");
@@ -7088,7 +8901,17 @@ mod headless {
     fn every_page_renders_in_both_themes() {
         for appearance in [gpui::WindowAppearance::Light, gpui::WindowAppearance::Dark] {
             let mut panel = Panel::new(appearance);
-            for tab in [Tab::Share, Tab::Clipboard, Tab::Account, Tab::Settings] {
+            for tab in [
+                Tab::Share,
+                Tab::Clipboard,
+                Tab::Account,
+                Tab::Settings,
+                Tab::Overview,
+                Tab::Transfers,
+                Tab::Notifications,
+                Tab::Desktop,
+                Tab::Camera,
+            ] {
                 panel.open_tab(tab);
                 assert_fixed_frame(&mut panel);
             }
@@ -7105,5 +8928,133 @@ mod headless {
             panel.with(|view, _| view.discovering = true);
             assert_fixed_frame(&mut panel);
         }
+    }
+
+    fn local_send_peer() -> crate::localsend::Peer {
+        crate::localsend::Peer {
+            device: mc_localsend::protocol::RemoteDevice {
+                info: mc_localsend::DeviceInfo {
+                    alias: "Galaxy S24".to_owned(),
+                    version: "2.2".to_owned(),
+                    device_model: Some("SM-S921".to_owned()),
+                    device_type: "mobile".to_owned(),
+                    fingerprint: "A1B2C3D4E5F6".to_owned(),
+                    port: mc_localsend::protocol::DEFAULT_PORT,
+                    protocol: "https".to_owned(),
+                    download: false,
+                },
+                ip: "192.168.1.50".to_owned(),
+                port: mc_localsend::protocol::DEFAULT_PORT,
+                protocol: "https".to_owned(),
+            },
+            seen_at: Instant::now(),
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn radar_shows_discovered_localsend_devices_and_filters_by_protocol() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        let peer = local_send_peer();
+        let peer_id = peer.id();
+        panel.with(|view, _| {
+            view.localsend.peers.push(peer);
+            view.radar_selected = Some(peer_id);
+        });
+        assert!(panel.find("radar-panel").is_some());
+        assert!(panel.find("radar-node-0").is_some());
+        assert!(panel.find("radar-row-0").is_some());
+        assert!(panel.find("localsend-row-0").is_some());
+        assert!(panel.find("localsend-send-0").is_some());
+        assert!(
+            panel.find("localsend-selected").is_some(),
+            "selecting a LocalSend device exposes the send action"
+        );
+        assert!(panel.find("localsend-send-selected").is_some());
+        assert_fixed_frame(&mut panel);
+        drop(panel);
+
+        // Filtering to Xiaomi devices hides the LocalSend list and leaves the
+        // radar empty until a Xiaomi peer shows up.
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        panel.with(|view, _| view.localsend.peers.push(local_send_peer()));
+        panel.click("radar-filter-xiaomi");
+        assert!(panel.find("radar-empty").is_some());
+        assert!(panel.find("empty-peers").is_some());
+        assert_eq!(panel.read(|view| view.radar_filter), RadarFilter::Xiaomi);
+        panel.click("radar-filter-localsend");
+        assert_eq!(panel.read(|view| view.radar_filter), RadarFilter::LocalSend);
+        assert!(panel.find("localsend-row-0").is_some());
+        assert!(panel.find("empty-peers").is_none());
+    }
+
+    #[test]
+    fn transfers_page_lists_localsend_tasks_and_incoming_requests() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        let peer = local_send_peer();
+        let target_id = peer.id();
+        let target = mc_localsend::sender::SendTarget::from_device(&peer.device);
+        panel.with(|view, _| {
+            view.localsend.tasks.push(crate::localsend::Task {
+                id: "ls-1".to_owned(),
+                target_id,
+                target_name: "Galaxy S24".to_owned(),
+                target,
+                paths: Vec::new(),
+                snapshot: mc_localsend::sender::SendSnapshot {
+                    phase: "transferring".to_owned(),
+                    files: Vec::new(),
+                    total_bytes: 4096,
+                    sent_bytes: 2048,
+                    error: None,
+                    note: None,
+                    pin_retry: false,
+                },
+                finished: false,
+            });
+            view.localsend
+                .sessions
+                .push(mc_localsend::server::SessionSnapshot {
+                    session_id: "s-1".to_owned(),
+                    state: "pending".to_owned(),
+                    sender: mc_localsend::server::SenderSnapshot {
+                        alias: "Galaxy S24".to_owned(),
+                        version: "2.2".to_owned(),
+                        device_model: None,
+                        device_type: "mobile".to_owned(),
+                        fingerprint: "A1B2C3D4E5F6".to_owned(),
+                        port: mc_localsend::protocol::DEFAULT_PORT,
+                        protocol: "https".to_owned(),
+                        download: false,
+                        ip: "192.168.1.50".to_owned(),
+                    },
+                    files: vec![mc_localsend::server::FileSnapshot {
+                        id: "f-1".to_owned(),
+                        file_name: "photo.jpg".to_owned(),
+                        size: 2048,
+                        file_type: "image/jpeg".to_owned(),
+                        state: "pending".to_owned(),
+                        received: 0,
+                        saved_path: None,
+                        saved_name: None,
+                        error: None,
+                    }],
+                    total_size: 2048,
+                    received_bytes: 0,
+                    created_at: 1,
+                });
+        });
+        panel.open_tab(Tab::Transfers);
+        // LocalSend is not running in the test harness, so the off notice is
+        // shown, but queued tasks and incoming requests still render.
+        assert!(panel.find("card-localsend-off").is_some());
+        let task = panel.bounds("card-task");
+        assert!(close(left(task), CONTENT_LEFT) && close(width(task), CONTENT_W));
+        assert!(panel.find("localsend-cancel-0").is_some());
+        assert!(panel.find("card-session").is_some());
+        assert!(panel.find("localsend-accept-0").is_some());
+        assert!(panel.find("localsend-decline-0").is_some());
+        assert!(panel.find("progress-bar").is_some());
+        assert_fixed_frame(&mut panel);
     }
 }

@@ -921,6 +921,7 @@ pub fn activate_panel_window() {
 /// hides behind the taskbar, and the system DPI so the result is in the same
 /// logical coordinate space the window is created in.
 #[must_use]
+#[allow(dead_code)]
 pub fn panel_origin_dips() -> Option<(f32, f32)> {
     unsafe {
         let mut area = RECT::default();
@@ -969,13 +970,11 @@ pub fn shelf_origin_dips() -> Option<(f32, f32)> {
     }
 }
 
-/// Positions the panel just above the tray click point, centred on it
-/// horizontally, and resets it to the design size (380x560 DIP) at the
+/// Positions the full workspace in the work area and resets it to design size at the
 /// window DPI — undoing any Aero Snap maximize or manual resize that
 /// happened while dragging the titlebar.
 ///
-/// When `cursor` is `None` (no click recorded, e.g. first show), the panel
-/// falls back to the bottom-right corner of the primary work area.
+/// The tray click point is ignored because the workspace is no longer a flyout.
 pub fn position_panel_near(cursor: Option<(i32, i32)>) {
     let Some(hwnd) = find_panel_hwnd() else {
         return;
@@ -997,12 +996,9 @@ pub fn position_panel_near(cursor: Option<(i32, i32)>) {
         let width = (crate::ui::PANEL_W * scale) as i32;
         let height = (crate::ui::PANEL_H * scale) as i32;
 
-        // Anchor: above the click point, centred on it; fall back to the
-        // bottom-right corner when there is no click to anchor to.
-        let (anchor_x, anchor_y) =
-            cursor.unwrap_or((area.right - width / 2 - 12, area.bottom - 12));
-        let mut x = anchor_x - width / 2;
-        let mut y = anchor_y - height - 12;
+        let _ = cursor;
+        let mut x = area.left + ((area.right - area.left - width) / 2).max(8);
+        let mut y = area.top + ((area.bottom - area.top - height) / 2).max(8);
 
         // Clamp inside the work area so the panel never hangs off-screen.
         if x < area.left + 8 {
@@ -1017,10 +1013,7 @@ pub fn position_panel_near(cursor: Option<(i32, i32)>) {
         if y + height > area.bottom - 8 {
             y = area.bottom - height - 8;
         }
-        eprintln!(
-            "[pos] near ({}, {}) -> {},{} {}x{}",
-            anchor_x, anchor_y, x, y, width, height
-        );
+        eprintln!("[pos] workspace -> {},{} {}x{}", x, y, width, height);
         let moved = SetWindowPos(
             hwnd,
             Some(windows::Win32::UI::WindowsAndMessaging::HWND_TOP),

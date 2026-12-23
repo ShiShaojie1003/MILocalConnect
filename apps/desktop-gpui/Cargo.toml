@@ -66,6 +66,7 @@ mc-daemon = { path = "../../crates/mc-daemon" }
 mc-discovery = { path = "../../crates/mc-discovery" }
 mc-clipboard = { path = "../../crates/mc-clipboard" }
 mc-identity = { path = "../../crates/mc-identity" }
+mc-localsend = { path = "../../crates/mc-localsend" }
 mc-mirror = { path = "../../crates/mc-mirror" }
 mc-proto = { path = "../../crates/mc-proto" }
 # Already in the lock through gpui; used only by the off-screen screenshot mode.

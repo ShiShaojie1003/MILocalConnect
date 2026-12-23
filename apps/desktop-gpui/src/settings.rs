@@ -16,6 +16,9 @@ pub struct Settings {
     pub device_name: String,
     /// Whether the cross-device clipboard channel is served.
     pub clipboard: bool,
+    /// Whether the LocalSend v2 service (HTTPS receiver + multicast discovery) is enabled.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub localsend: bool,
     /// Whether the receiver starts with the shell.
     pub autostart_service: bool,
     /// Whether Windows launches the shell at login (mirrors the HKCU Run
@@ -72,6 +75,10 @@ const fn default_true() -> bool {
     true
 }
 
+const fn is_true(value: &bool) -> bool {
+    *value
+}
+
 const fn default_mirror_volume() -> f32 {
     DEFAULT_MIRROR_VOLUME
 }
@@ -107,6 +114,7 @@ impl Default for Settings {
             device_name: mc_daemon::platform::host_name()
                 .unwrap_or_else(|| "MILocalConnect-Windows".to_owned()),
             clipboard: true,
+            localsend: true,
             autostart_service: true,
             launch_at_login: false,
             inbox_dir: None,

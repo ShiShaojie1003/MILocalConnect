@@ -173,6 +173,34 @@ pub struct Palette {
     pub focus_outer: u32,
     /// `FocusStrokeColorInner` — the inner ring of a focused control.
     pub focus_inner: u32,
+    /// Whether this is the dark theme (used for the design-token surfaces).
+    pub dark: bool,
+}
+
+impl Palette {
+    /// Main content sheet fill (#ffffff light / #292929 dark).
+    #[must_use]
+    pub const fn surface(&self) -> u32 {
+        if self.dark { 0xFF29_2929 } else { 0xFFFF_FFFF }
+    }
+
+    /// Card fill on the content sheet (#f3f3f3 light / #323232 dark).
+    #[must_use]
+    pub const fn card_fill(&self) -> u32 {
+        if self.dark { 0xFF32_3232 } else { 0xFFF3_F3F3 }
+    }
+
+    /// Hairline stroke used by the design (#e1e1e1 light / #404040 dark).
+    #[must_use]
+    pub const fn design_stroke(&self) -> u32 {
+        if self.dark { 0xFF40_4040 } else { 0xFFE1_E1E1 }
+    }
+
+    /// Muted text colour (#616161 light / #b5b5b5 dark).
+    #[must_use]
+    pub const fn muted(&self) -> u32 {
+        if self.dark { 0xFFB5_B5B5 } else { 0xFF61_6161 }
+    }
 }
 
 /// Windows 11 Fluent dark theme (`Default` dictionary).
@@ -217,6 +245,7 @@ const DARK: Palette = Palette {
     attention_bg: 0x08FFFFFF,
     focus_outer: 0xFFFFFFFF,
     focus_inner: 0xB3000000,
+    dark: true,
 };
 
 /// Windows 11 Fluent light theme (`Light` dictionary).
@@ -261,6 +290,7 @@ const LIGHT: Palette = Palette {
     attention_bg: 0x80F6F6F6,
     focus_outer: 0xE4000000,
     focus_inner: 0xB3FFFFFF,
+    dark: false,
 };
 
 /// Picks the palette for the current window appearance.
@@ -277,13 +307,451 @@ pub const TITLEBAR_H: f32 = 32.0;
 /// Caption button width in DIPs.
 pub const CAPTION_W: f32 = 46.0;
 /// Panel design width in DIPs (used for titlebar hit tests).
-pub const PANEL_W: f32 = 420.0;
+pub const PANEL_W: f32 = 1120.0;
 /// Panel design height in DIPs.
-pub const PANEL_H: f32 = 680.0;
+pub const PANEL_H: f32 = 720.0;
 /// Height of the bottom status bar.
 pub const STATUS_BAR_H: f32 = 36.0;
 /// Horizontal padding of the page content, matching Win11 Settings (14px).
 pub const PAGE_PAD: f32 = 14.0;
+
+/// One nearby device shown in the radar and its list alternative.
+pub struct RadarNode<'a> {
+    /// Stable selection key (protocol-prefixed).
+    pub id: &'a str,
+    /// Display name.
+    pub name: &'a str,
+    /// Protocol caption such as `小米互传` or `LocalSend · HTTPS`.
+    pub protocol: &'a str,
+    /// Secondary caption shown in the list.
+    pub caption: &'a str,
+    /// Whether this device is the current selection.
+    pub selected: bool,
+    /// Whether the device has not been seen recently.
+    pub offline: bool,
+}
+
+/// Design page heading: a 30px semibold title with a muted subtitle.
+pub fn page_heading(title: &str, subtitle: &str, p: &Palette) -> gpui::AnyElement {
+    div()
+        .debug_selector(|| "page-heading".into())
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(
+            div()
+                .text_size(px(28.0))
+                .line_height(px(36.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(argb(p.text))
+                .child(title.to_owned()),
+        )
+        .child(
+            div()
+                .text_size(px(13.0))
+                .line_height(px(18.0))
+                .text_color(argb(p.muted()))
+                .child(subtitle.to_owned()),
+        )
+        .into_any_element()
+}
+
+/// A clickable 92px design card: title, muted subtitle and a trailing chevron.
+pub fn lite_card(
+    id: &str,
+    title: &str,
+    subtitle: &str,
+    p: &Palette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::AnyElement {
+    let hover_bg = p.bg_tertiary;
+    div()
+        .id(SharedString::from(id.to_owned()))
+        .debug_selector({
+            let id = id.to_owned();
+            move || id.clone()
+        })
+        .w_full()
+        .min_h(px(92.0))
+        .px(px(20.0))
+        .py(px(16.0))
+        .rounded(px(8.0))
+        .bg(argb(p.card_fill()))
+        .border_1()
+        .border_color(argb(p.design_stroke()))
+        .cursor_pointer()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .hover(move |style| style.bg(argb(hover_bg)))
+        .on_click(on_click)
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(17.0))
+                        .line_height(px(24.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(argb(p.text))
+                        .text_ellipsis()
+                        .child(title.to_owned()),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .line_height(px(18.0))
+                        .text_color(argb(p.muted()))
+                        .text_ellipsis()
+                        .child(subtitle.to_owned()),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(22.0))
+                .line_height(px(24.0))
+                .text_color(argb(p.muted()))
+                .child("›"),
+        )
+        .into_any_element()
+}
+
+/// A thin accent progress bar; `fraction` is clamped to `0..=1`.
+pub fn progress_bar(fraction: f32, p: &Palette) -> gpui::AnyElement {
+    let fraction = fraction.clamp(0.0, 1.0);
+    div()
+        .debug_selector(|| "progress-bar".into())
+        .w_full()
+        .h(px(6.0))
+        .rounded(px(3.0))
+        .bg(argb(p.control_alt))
+        .overflow_hidden()
+        .child(
+            div()
+                .h_full()
+                .w(gpui::relative(fraction))
+                .rounded(px(3.0))
+                .bg(argb(p.accent)),
+        )
+        .into_any_element()
+}
+
+/// The device radar: static concentric rings, the local device at the centre
+/// and nearby devices at stable orbit slots, plus a list alternative.
+///
+/// `on_select` receives the id of a clicked orbit node or list row.
+pub fn radar_panel(
+    nodes: &[RadarNode<'_>],
+    local_name: &str,
+    p: &Palette,
+    on_select: impl Fn(SharedString, &mut Window, &mut App) + 'static,
+) -> gpui::AnyElement {
+    const AREA_W: f32 = 430.0;
+    const AREA_H: f32 = 440.0;
+    const CENTER_X: f32 = 215.0;
+    const CENTER_Y: f32 = 205.0;
+    const ORBIT: f32 = 130.0;
+    const NODE: f32 = 54.0;
+    const LABEL_W: f32 = 120.0;
+    type SelectHandler = std::rc::Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
+    let handler: SelectHandler = std::rc::Rc::new(on_select);
+
+    let ring = |diameter: f32| {
+        div()
+            .absolute()
+            .left(px((AREA_W - diameter) / 2.0))
+            .top(px((AREA_H - diameter) / 2.0))
+            .w(px(diameter))
+            .h(px(diameter))
+            .rounded_full()
+            .border_1()
+            .border_color(argb(p.design_stroke()))
+    };
+    let mut canvas: Vec<gpui::AnyElement> = vec![
+        ring(130.0).into_any_element(),
+        ring(250.0).into_any_element(),
+        ring(370.0).into_any_element(),
+    ];
+
+    let shown: Vec<(usize, &RadarNode<'_>)> = nodes.iter().enumerate().take(5).collect();
+    let count = shown.len().max(1);
+    for (slot, (index, node)) in shown.iter().enumerate() {
+        #[allow(clippy::cast_precision_loss)]
+        let angle =
+            -std::f32::consts::FRAC_PI_2 + slot as f32 * std::f32::consts::TAU / count as f32;
+        let left = CENTER_X + ORBIT * angle.cos() - LABEL_W / 2.0;
+        let top = CENTER_Y + ORBIT * angle.sin() - NODE / 2.0;
+        let id = node.id.to_owned();
+        let handler = std::rc::Rc::clone(&handler);
+        let border = if node.offline {
+            p.text_tertiary
+        } else if node.selected {
+            p.accent
+        } else {
+            p.accent_text
+        };
+        canvas.push(
+            div()
+                .id(SharedString::from(format!("radar-node-{index}")))
+                .debug_selector(move || format!("radar-node-{index}"))
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .w(px(LABEL_W))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(3.0))
+                .cursor_pointer()
+                .on_click(move |_, window, cx| {
+                    handler(SharedString::from(id.clone()), window, cx);
+                })
+                .child(
+                    div()
+                        .w(px(NODE))
+                        .h(px(NODE))
+                        .rounded_full()
+                        .border_2()
+                        .border_color(argb(border))
+                        .bg(argb(p.card_fill()))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(argb(p.accent))
+                        .text_size(px(22.0))
+                        .child("▣"),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .line_height(px(18.0))
+                        .text_color(argb(p.text))
+                        .text_ellipsis()
+                        .child(node.name.to_owned()),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .line_height(px(15.0))
+                        .text_color(argb(p.muted()))
+                        .child(format!(
+                            "{}{}",
+                            node.protocol,
+                            if node.offline { " · 离线" } else { "" }
+                        )),
+                )
+                .into_any_element(),
+        );
+    }
+
+    canvas.push(
+        div()
+            .debug_selector(|| "radar-local".into())
+            .absolute()
+            .left(px(CENTER_X - LABEL_W / 2.0))
+            .top(px(CENTER_Y - 28.0))
+            .w(px(LABEL_W))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .w(px(56.0))
+                    .h(px(56.0))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(argb(p.accent))
+                    .bg(argb(p.card_fill()))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(argb(p.accent))
+                    .text_size(px(22.0))
+                    .child("▣"),
+            )
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .line_height(px(18.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(argb(p.text))
+                    .child("本机"),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .line_height(px(15.0))
+                    .text_color(argb(p.muted()))
+                    .child(local_name.to_owned()),
+            )
+            .into_any_element(),
+    );
+
+    let empty = nodes.is_empty();
+    let mut list_rows: Vec<gpui::AnyElement> = nodes
+        .iter()
+        .take(6)
+        .enumerate()
+        .map(|(index, node)| {
+            let id = node.id.to_owned();
+            let handler = std::rc::Rc::clone(&handler);
+            let stripe = if node.selected { p.accent } else { 0x0000_0000 };
+            div()
+                .id(SharedString::from(format!("radar-row-{index}")))
+                .debug_selector(move || format!("radar-row-{index}"))
+                .relative()
+                .w_full()
+                .flex()
+                .flex_row()
+                .gap(px(8.0))
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(6.0))
+                .bg(argb(if node.selected { p.bg } else { 0x0000_0000 }))
+                .cursor_pointer()
+                .on_click(move |_, window, cx| {
+                    handler(SharedString::from(id.clone()), window, cx);
+                })
+                .child(
+                    div()
+                        .w(px(3.0))
+                        .h_full()
+                        .flex_shrink_0()
+                        .rounded(px(2.0))
+                        .bg(argb(stripe)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .text_size(px(15.0))
+                                        .line_height(px(20.0))
+                                        .text_color(argb(p.text))
+                                        .text_ellipsis()
+                                        .child(node.name.to_owned()),
+                                )
+                                .children(node.offline.then(|| {
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(11.0))
+                                        .line_height(px(15.0))
+                                        .text_color(argb(p.muted()))
+                                        .child("离线")
+                                })),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .line_height(px(16.0))
+                                .text_color(argb(p.muted()))
+                                .text_ellipsis()
+                                .child(node.protocol.to_owned()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .line_height(px(16.0))
+                                .text_color(argb(p.text_tertiary))
+                                .text_ellipsis()
+                                .child(node.caption.to_owned()),
+                        ),
+                )
+                .into_any_element()
+        })
+        .collect();
+    if empty {
+        list_rows.push(
+            div()
+                .debug_selector(|| "radar-empty".into())
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .px(px(4.0))
+                .py(px(12.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .line_height(px(18.0))
+                        .text_color(argb(p.text))
+                        .child("附近还没有发现设备"),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .line_height(px(16.0))
+                        .text_color(argb(p.muted()))
+                        .child("点击「刷新」广播查找，或手动输入地址探测"),
+                )
+                .into_any_element(),
+        );
+    }
+
+    div()
+        .debug_selector(|| "radar-panel".into())
+        .w_full()
+        .flex()
+        .flex_row()
+        .gap(px(16.0))
+        .p(px(20.0))
+        .rounded(px(8.0))
+        .bg(argb(p.card_fill()))
+        .border_1()
+        .border_color(argb(p.design_stroke()))
+        .child(
+            div()
+                .relative()
+                .flex_shrink_0()
+                .w(px(AREA_W))
+                .h(px(AREA_H))
+                .children(canvas),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .h(px(AREA_H))
+                .p(px(12.0))
+                .rounded(px(8.0))
+                .bg(argb(p.bg))
+                .border_1()
+                .border_color(argb(p.design_stroke()))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .pb(px(6.0))
+                        .text_size(px(16.0))
+                        .line_height(px(22.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(argb(p.text))
+                        .child(format!("附近设备 · {}", nodes.len())),
+                )
+                .children(list_rows),
+        )
+        .into_any_element()
+}
 
 /// Asset path for the embedded brand mark PNG.
 pub const BRAND_LOGO_PATH: &str = "brand/logo.png";
@@ -763,18 +1231,22 @@ const BTN_RADIUS: f32 = 4.0;
 /// A Win11 button sized to its label, so an action beside a text field or
 /// in a section header never eats half the row.
 pub fn button(
-    id: &'static str,
+    id: impl Into<SharedString>,
     label: &str,
     variant: ButtonVariant,
     p: &Palette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::AnyElement {
+    let id: SharedString = id.into();
     let (bg, fg, outline) = variant.rest(p);
     let bg_hover = variant.hover(p);
     let bg_pressed = variant.pressed(p);
     let mut b = div()
-        .id(id)
-        .debug_selector(move || id.into())
+        .id(id.clone())
+        .debug_selector({
+            let id = id.clone();
+            move || id.to_string()
+        })
         .h(px(BTN_H))
         .px(px(11.))
         .min_w(px(48.))
@@ -794,71 +1266,18 @@ pub fn button(
     b.flex_shrink_0().into_any_element()
 }
 
-/// Header card: brand, name + status, and the start/stop button.
-///
-/// The macOS app puts the service identity at the very top of every tab; this
-/// is the same block in Fluent clothing: the brand mark, a `Subtitle` device
-/// name with the live status, a `Caption` detail line, and a real `Button`
-/// (Critical while running, Accent while stopped) as the one action.
-pub fn status_header(
-    title: &str,
-    online: bool,
-    detail: &str,
-    running: bool,
-    p: &Palette,
-    on_action: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> gpui::AnyElement {
-    let (label, variant) = if running {
-        ("停止", ButtonVariant::Critical)
-    } else {
-        ("启动", ButtonVariant::Accent)
-    };
+/// Compact protocol detail row used by the radar's nearby-device list.
+pub fn text_row(title: &str, subtitle: &str, p: &Palette) -> gpui::AnyElement {
     div()
         .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(12.))
-        .child(brand_logo("brand-logo", 40.0))
+        .flex_col()
+        .gap(px(2.0))
+        .child(text(BODY).child(title.to_owned()))
         .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(text(BODY_STRONG).text_ellipsis().child(title.to_owned()))
-                        .child(if online {
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.))
-                                .flex_shrink_0()
-                                .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(argb(p.success)))
-                                .child(text(CAPTION).child("在线"))
-                                .into_any_element()
-                        } else {
-                            text(CAPTION)
-                                .text_color(argb(p.text_secondary))
-                                .flex_shrink_0()
-                                .child("未运行")
-                                .into_any_element()
-                        }),
-                )
-                .child(
-                    text(CAPTION)
-                        .text_color(argb(p.text_secondary))
-                        .text_ellipsis()
-                        .child(detail.to_owned()),
-                ),
+            text(CAPTION)
+                .text_color(argb(p.text_secondary))
+                .child(subtitle.to_owned()),
         )
-        .child(button("header-action", label, variant, p, on_action))
         .into_any_element()
 }
 
@@ -872,28 +1291,18 @@ pub fn status_header(
 /// This is what Win11 Settings itself uses for page tabs. The previous
 /// revision copied `Pivot` (24px SemiLight), which is a phone-scale control
 /// and read as oversized in a 420px panel.
-pub const NAV_PANE_H: f32 = 48.0;
 pub const NAV_ITEM_H: f32 = 40.0;
-pub const NAV_INDICATOR_W: f32 = 16.0;
-const NAV_INDICATOR_H: f32 = 3.0;
-const NAV_INDICATOR_RADIUS: f32 = 2.0;
 
 /// Width of the tab track: the panel minus the page padding on both sides.
 #[must_use]
 pub const fn nav_track_width() -> f32 {
-    PANEL_W - 2.0 * PAGE_PAD
+    208.0
 }
 
-/// Width of one (equal-width) tab.
+/// Width of one navigation item.
 #[must_use]
 pub const fn nav_item_width() -> f32 {
-    nav_track_width() / 4.0
-}
-
-/// Left edge of the selection indicator when tab `index` is selected.
-#[must_use]
-pub const fn nav_indicator_left(index: u8) -> f32 {
-    nav_item_width() * index as f32 + (nav_item_width() - NAV_INDICATOR_W) / 2.0
+    nav_track_width()
 }
 
 /// The page tabs (互传 / 剪贴板 / 账号 / 设置) as a Win11 top `NavigationView`.
@@ -907,7 +1316,16 @@ pub fn segmented(
     p: &Palette,
     on_select: impl Fn(u8, &mut Window, &mut App) + 'static,
 ) -> gpui::AnyElement {
-    const LABELS: [&str; 4] = ["互传", "剪贴板", "账号", "设置"];
+    const LABELS: [&str; 8] = [
+        "概览",
+        "设备雷达",
+        "文件传输",
+        "剪贴板",
+        "通知",
+        "妙享桌面",
+        "手机相机",
+        "设置",
+    ];
     let on_select = std::rc::Rc::new(on_select);
 
     let items: Vec<_> = LABELS
@@ -946,38 +1364,41 @@ pub fn segmented(
         })
         .collect();
 
-    // The bar starts under the previously selected tab and slides under the
-    // newly selected one.
-    let from_x = nav_indicator_left(previous);
-    let to_x = nav_indicator_left(selected);
-    let indicator = div()
-        .id("seg-indicator")
-        .debug_selector(|| "seg-indicator".into())
-        .absolute()
-        .bottom(px(NAV_PANE_H - NAV_ITEM_H))
-        .w(px(NAV_INDICATOR_W))
-        .h(px(NAV_INDICATOR_H))
-        .rounded(px(NAV_INDICATOR_RADIUS))
-        .bg(argb(p.accent))
-        .with_animation(
-            ("seg-indicator", usize::from(selected)),
-            Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()),
-            move |el, delta| el.left(px(from_x + (to_x - from_x) * delta)),
-        );
+    let _ = previous;
 
     div()
         .relative()
         .w(px(nav_track_width()))
-        .h(px(NAV_PANE_H))
-        .child(
-            div()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .children(items.into_iter().enumerate().map(|(index, item)| {
+            let selected_item = index == usize::from(selected);
+            let indicator_color = p.accent;
+            let row = div()
+                .relative()
                 .w_full()
                 .h(px(NAV_ITEM_H))
                 .flex()
                 .flex_row()
-                .children(items),
-        )
-        .child(indicator)
+                .items_center()
+                .child(item);
+            if selected_item {
+                row.child(
+                    div()
+                        .debug_selector(|| "seg-indicator".into())
+                        .absolute()
+                        .left(px(0.0))
+                        .top(px(6.0))
+                        .w(px(3.0))
+                        .h(px(28.0))
+                        .rounded(px(2.0))
+                        .bg(argb(indicator_color)),
+                )
+            } else {
+                row
+            }
+        }))
         .into_any_element()
 }
 
@@ -1845,15 +2266,17 @@ pub fn scroll_page(page: ScrollPage<'_>) -> gpui::AnyElement {
                         .track_scroll(&handle)
                         .child(
                             div()
-                                // Absolute, not 100%: see the type comment.
-                                .w(px(PANEL_W))
+                                // Full width of the padded content card; the
+                                // scroll viewport owns the remaining space.
+                                .w_full()
+                                .min_w(px(0.))
                                 .flex_shrink_0()
                                 .flex()
                                 .flex_col()
                                 .gap(px(4.))
                                 .pt(px(4.))
                                 .pb(px(PAGE_PAD))
-                                .px(px(PAGE_PAD))
+                                .px(px(24.))
                                 .children(children),
                         ),
                 )
@@ -2655,25 +3078,33 @@ mod tests {
         assert_eq!((BODY_STRONG.size, BODY_STRONG.line), (14.0, 20.0));
         assert_eq!(BODY_STRONG.weight, FontWeight::SEMIBOLD);
         assert_eq!((SUBTITLE.size, SUBTITLE.line), (20.0, 28.0));
-        assert_eq!(NAV_PANE_H, 48.0);
         assert_eq!(NAV_ITEM_H, 40.0);
-        assert_eq!((NAV_INDICATOR_W, NAV_INDICATOR_H), (16.0, 3.0));
     }
 
-    /// The selection indicator is centred under whichever tab is selected
-    /// and never leaves the track.
+    /// The sidebar items span the 228px navigation column: 10px padding on
+    /// each side of a 208px track, one 40px row per page.
     #[test]
-    fn navigation_indicator_stays_under_its_tab() {
-        assert_eq!(nav_track_width(), PANEL_W - 2.0 * PAGE_PAD);
-        let item = nav_item_width();
-        for index in 0_u8..4 {
-            let left = nav_indicator_left(index);
-            assert_eq!(
-                left,
-                item * f32::from(index) + (item - NAV_INDICATOR_W) / 2.0
-            );
-            assert!(left >= 0.0 && left + NAV_INDICATOR_W <= nav_track_width());
-        }
+    fn navigation_items_fill_the_sidebar_track() {
+        assert_eq!(nav_track_width(), 208.0);
+        assert_eq!(nav_item_width(), nav_track_width());
+        assert_eq!(NAV_ITEM_H, 40.0);
+    }
+
+    /// The design tokens are the MiConnect Lite palette, not approximations.
+    #[test]
+    fn design_tokens_match_the_lite_design() {
+        let light = palette(WindowAppearance::Light);
+        assert_eq!(light.bg, 0xFFF3_F3F3);
+        assert_eq!(light.surface(), 0xFFFF_FFFF);
+        assert_eq!(light.card_fill(), 0xFFF3_F3F3);
+        assert_eq!(light.design_stroke(), 0xFFE1_E1E1);
+        assert_eq!(light.muted(), 0xFF61_6161);
+        let dark = palette(WindowAppearance::Dark);
+        assert_eq!(dark.bg, 0xFF20_2020);
+        assert_eq!(dark.surface(), 0xFF29_2929);
+        assert_eq!(dark.design_stroke(), 0xFF40_4040);
+        assert_eq!(dark.muted(), 0xFFB5_B5B5);
+        assert_eq!(dark.accent, 0xFF60_CDFF);
     }
 
     #[test]
