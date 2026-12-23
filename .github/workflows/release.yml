@@ -1,5 +1,7 @@
 name: Release MILocalConnect
 
+# Runs on v* tags (and manual workflow_dispatch); macOS arm64 + Intel and
+# Windows x86_64 artifacts are published as a GitHub Release from CHANGELOG.md.
 on:
   # Only version tags and manual runs build/release the full macOS + Windows
   # matrix; ordinary pushes and pull requests do not trigger these checks.
