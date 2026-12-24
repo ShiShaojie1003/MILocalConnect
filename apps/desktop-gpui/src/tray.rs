@@ -1,40 +1,43 @@
 //! Win32 notification-area icon for the GPUI shell.
 //!
 //! The tray owns a hidden message window on its own thread. Left click
-//! raises the GPUI panel window, right click opens a small menu with an
-//! exit entry that asks the GPUI loop to shut down gracefully.
+//! toggles the GPUI panel window, and right click toggles the tray flyout.
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64, Ordering};
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFY_ICON_DATA_FLAGS, NOTIFY_ICON_INFOTIP_FLAGS, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NOTIFY_ICON_DATA_FLAGS, NOTIFY_ICON_INFOTIP_FLAGS, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER,
+    Shell_NotifyIconGetRect, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, BringWindowToTop, CW_USEDEFAULT, CallNextHookEx, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DestroyMenu, DispatchMessageW, EnumWindows, FindWindowW, GA_PARENT,
-    GetAncestor, GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
+    BringWindowToTop, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW,
+    EnumWindows, FindWindowW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
     GetWindowRect, GetWindowThreadProcessId, HICON, HWND_NOTOPMOST, HWND_TOPMOST, IMAGE_ICON,
-    IsWindowVisible, LR_LOADFROMFILE, LoadImageW, MENU_ITEM_FLAGS, MSLLHOOKSTRUCT, PostMessageW,
-    RegisterClassW, SPI_GETCLIENTAREAANIMATION, SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SetForegroundWindow, SetWindowPos, SetWindowsHookExW, ShowWindow, SystemParametersInfoW,
-    TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN, TRACK_POPUP_MENU_FLAGS, TrackPopupMenuEx,
-    TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WNDCLASSW, WindowFromPoint,
+    IsWindowVisible, LR_LOADFROMFILE, LoadImageW, PostMessageW, RegisterClassW,
+    SPI_GETCLIENTAREAANIMATION, SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_LBUTTONUP,
+    WM_RBUTTONUP, WNDCLASSW,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
 /// Set when the tray menu asks the app to exit; the close interceptor then
 /// lets the window go instead of hiding it.
 pub static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
-static APP_QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static SHELF_CLOSE_REQUESTED: AtomicBool = AtomicBool::new(false);
+static APP_QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Consumes a pending application exit request.
+pub fn take_app_quit_request() -> bool {
+    APP_QUIT_REQUESTED.swap(false, Ordering::SeqCst)
+}
 
 /// Process id of the shell, captured at startup so the tray callback can
 /// restrict its window search to this process.
@@ -51,166 +54,300 @@ const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 const WM_SHELF_SHOW: u32 = WM_APP + 2;
 /// Ends a shelf preview the same way releasing a drag does.
 const WM_SHELF_HIDE: u32 = WM_APP + 3;
+/// Tray-thread message asking to reposition the hidden drag hot zone.
+const WM_HOTZONE_REFRESH: u32 = WM_APP + 4;
+/// Tray-thread message running one raw shelf window operation (show/hide/
+/// accent reset). Cross-thread Win32 calls behave like an external caller and
+/// let GPUI process the resulting window messages from its normal loop.
+const WM_SHELF_OP: u32 = WM_APP + 5;
 /// Win32 power broadcast sent to top-level windows when the system suspends or wakes.
 const WM_POWERBROADCAST: u32 = 0x0218;
 /// System resumed from sleep/hibernation following user activity.
 const PBT_APMRESUMESUSPEND: usize = 0x0007;
 /// System resumed automatically from a low-power state.
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
-/// Menu command: show the panel.
-const CMD_SHOW: usize = 1;
-/// Menu command: open the floating quick-send drop shelf.
-const CMD_SHELF: usize = 3;
-/// Menu command: quit the app.
-const CMD_QUIT: usize = 2;
+// Low bit is desired visibility; upper bits identify the latest user action.
+static FLYOUT_DESIRED: AtomicU64 = AtomicU64::new(0);
+static FLYOUT_DISCOVER_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the compact GPUI tray flyout is requested.
+pub fn flyout_requested() -> bool {
+    flyout_revision() & 1 != 0
+}
+
+pub(crate) fn flyout_revision() -> u64 {
+    FLYOUT_DESIRED.load(Ordering::SeqCst)
+}
+
+fn next_flyout_state(state: u64, visible: bool) -> u64 {
+    (state.wrapping_add(2) & !1) | u64::from(visible)
+}
+
+fn toggle_flyout() -> bool {
+    let previous = FLYOUT_DESIRED
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
+            Some(next_flyout_state(state, state & 1 == 0))
+        })
+        .expect("flyout update is infallible");
+    previous & 1 == 0
+}
+
+/// A delayed failure or focus event must not cancel a newer user action.
+pub(crate) fn dismiss_flyout_revision(revision: u64) {
+    let _ = FLYOUT_DESIRED.compare_exchange(
+        revision,
+        next_flyout_state(revision, false),
+        Ordering::SeqCst,
+        Ordering::SeqCst,
+    );
+}
+
+/// Consumes the discovery request associated with an opening click.
+pub fn take_flyout_discover_request() -> bool {
+    FLYOUT_DISCOVER_REQUESTED.swap(false, Ordering::SeqCst)
+}
+
+/// Requests dismissal, superseding any in-flight opening.
+pub fn dismiss_flyout() {
+    let _ = FLYOUT_DESIRED.try_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
+        Some(next_flyout_state(state, false))
+    });
+}
+
+/// A click on the tray icon is itself the toggle; do not also dismiss on blur.
+pub(crate) fn cursor_over_tray_icon() -> bool {
+    let hwnd = HWND(TRAY_HWND.load(Ordering::SeqCst) as *mut core::ffi::c_void);
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let id = NOTIFYICONIDENTIFIER {
+        cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        ..Default::default()
+    };
+    let mut point = POINT::default();
+    let Ok(rect) = (unsafe { Shell_NotifyIconGetRect(&id) }) else {
+        return false;
+    };
+    (unsafe { GetCursorPos(&mut point).is_ok() })
+        && point.x >= rect.left
+        && point.x < rect.right
+        && point.y >= rect.top
+        && point.y < rect.bottom
+}
+
+fn own_flyout_hwnd() -> Option<HWND> {
+    let title = to_wide("MILocalConnect 托盘面板");
+    let hwnd = unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) }.ok()?;
+    let mut pid = 0_u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    (pid == std::process::id() && !hwnd.0.is_null()).then_some(hwnd)
+}
+
+/// Shows the tray flyout anchored above the cursor within the work area.
+pub fn show_flyout_window() -> bool {
+    let Some(hwnd) = own_flyout_hwnd() else {
+        return false;
+    };
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    };
+    unsafe {
+        // The flyout is a square-cornered rectangular panel: drop the Win11
+        // rounded mask so the complete rectangular surface is visible.
+        let _ = crate::appearance::set_window_corner(hwnd, false);
+        let mut point = POINT::default();
+        if GetCursorPos(&mut point).is_err() {
+            return false;
+        }
+        let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return false;
+        }
+        let area = info.rcWork;
+        let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) as f32;
+        let scale = if dpi > 0.0 { dpi / 96.0 } else { 1.0 };
+        let area_width = (area.right - area.left).max(1);
+        let area_height = (area.bottom - area.top).max(1);
+        let margin = ((12.0 * scale).round() as i32)
+            .min((area_width - 1) / 2)
+            .min((area_height - 1) / 2);
+        let width = ((FLYOUT_W * scale).round() as i32)
+            .min(area_width - 2 * margin)
+            .max(1);
+        let height_dips =
+            f32::from(crate::settings::Settings::load().effective_tray_panel_height());
+        let height = ((height_dips * scale).round() as i32)
+            .min(area_height - 2 * margin)
+            .max(1);
+        let x = (point.x - width / 2).clamp(area.left + margin, area.right - width - margin);
+        let y = (point.y - height).clamp(area.top + margin, area.bottom - height - margin);
+        if SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            width,
+            height,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        )
+        .is_err()
+        {
+            return false;
+        }
+    }
+    unsafe {
+        if !SetForegroundWindow(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            return false;
+        }
+    }
+    true
+}
+
+/// Cursor position in logical (DIP) screen coordinates using `window`'s DPI.
+///
+/// Drag handlers need screen-space deltas because the window itself moves
+/// while being resized, which keeps window-relative coordinates constant.
+pub fn cursor_screen_dips(window: &gpui::Window) -> Option<(f64, f64)> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    let RawWindowHandle::Win32(raw) = handle.as_raw() else {
+        return None;
+    };
+    let hwnd = HWND(raw.hwnd.get() as *mut core::ffi::c_void);
+    let mut point = POINT::default();
+    unsafe {
+        GetCursorPos(&mut point).ok()?;
+    }
+    let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) };
+    let scale = if dpi > 0 {
+        f64::from(dpi) / 96.0
+    } else {
+        f64::from(window.scale_factor())
+    };
+    Some((f64::from(point.x) / scale, f64::from(point.y) / scale))
+}
+
+/// Hides the tray flyout without affecting background services.
+pub fn hide_flyout_window() {
+    if let Some(hwnd) = own_flyout_hwnd() {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+    dismiss_flyout();
+}
 
 /// Window title of the compact drag-and-drop send shelf.
 pub const SHELF_TITLE: &str = "MILocalConnect 快传";
+/// Tray flyout width in DIPs.
+pub const FLYOUT_W: f32 = 340.0;
 
-/// Whether the global file-drag hook may pop the floating quick-send shelf.
-static DROP_SHELF_ENABLED: AtomicBool = AtomicBool::new(true);
+/// Resizes the tray flyout to `height_dips` DIPs while keeping its bottom edge
+/// anchored (the flyout opens above the tray icon), clamped to the work area.
+///
+/// The native move and resize are done in a single synchronous `SetWindowPos`
+/// so the top edge tracks the pointer exactly. GPUI receives `WM_MOVE` and
+/// `WM_SIZE` from that call and updates its renderer/input bounds immediately;
+/// an extra `Window::resize` would schedule a second, asynchronous
+/// `SetWindowPos` against stale bounds and make the flyout jump under the
+/// pointer (and lose the drag).
+pub fn resize_flyout_window(window: &mut gpui::Window, height_dips: f32) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    let Ok(handle) = window.window_handle() else {
+        return false;
+    };
+    let RawWindowHandle::Win32(raw) = handle.as_raw() else {
+        return false;
+    };
+    let hwnd = HWND(raw.hwnd.get() as *mut core::ffi::c_void);
+    let height_dips = height_dips.max(1.0);
+    unsafe {
+        let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd);
+        let scale = if dpi > 0 {
+            f64::from(dpi) / 96.0
+        } else {
+            f64::from(window.scale_factor())
+        };
+        let mut outer = RECT::default();
+        if GetWindowRect(hwnd, &mut outer).is_err() {
+            return false;
+        }
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: u32::try_from(std::mem::size_of::<MONITORINFO>()).unwrap_or(0),
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return false;
+        }
+        let area = info.rcWork;
+        let margin = (12.0 * scale).round() as i32;
+        let width = (outer.right - outer.left).max(1);
+        // Keep the bottom edge anchored inside the work area and cap the
+        // height by the space above it, so dragging past the top of the screen
+        // stops at the margin instead of pushing the bottom edge downward.
+        let bottom = outer.bottom.clamp(
+            area.top + margin + 1,
+            (area.bottom - margin).max(area.top + margin + 1),
+        );
+        let max_h = (bottom - (area.top + margin)).max(1);
+        let target_h = ((f64::from(height_dips) * scale).round() as i32).clamp(1, max_h);
+        let x = outer.left.clamp(
+            area.left + margin,
+            (area.right - margin - width).max(area.left),
+        );
+        let y = bottom - target_h;
+        SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            width,
+            target_h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+        .is_ok()
+    }
+}
+
+/// Whether the primary mouse button is currently held down.
+///
+/// Used by the flyout's top-edge resize loop so the resize keeps tracking the
+/// pointer even if the native window moves under it and GPUI stops receiving
+/// window-relative move/up events.
+pub fn left_mouse_button_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+    // SAFETY: `GetAsyncKeyState` only queries thread-independent key state.
+    let state = unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) };
+    (state as u16 & 0x8000) != 0
+}
+
 /// A file drag is in progress: the poll loop should show the send shelf.
 static SHELF_SHOW_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// The user released a drag that had shown the shelf.
 static SHELF_RELEASE_REQUESTED: AtomicBool = AtomicBool::new(false);
 
-/// Enables or disables the automatic drag-to-send floating shelf.
-pub fn set_drop_shelf_enabled(enabled: bool) {
-    DROP_SHELF_ENABLED.store(enabled, Ordering::SeqCst);
+/// Requests the manual quick-send shelf (tray flyout fallback).
+pub fn request_shelf_show() {
+    SHELF_SHOW_REQUESTED.store(true, Ordering::SeqCst);
 }
 
-/// State of the left-button gesture followed by the global mouse hook.
-#[derive(Default)]
-struct DragTracker {
-    /// The gesture began on a window that can start a file drag.
-    armed: bool,
-    /// The drag passed the threshold and already requested the shelf.
-    triggered: bool,
-    start_x: i32,
-    start_y: i32,
-}
-
-impl DragTracker {
-    fn button_down(&mut self, eligible: bool, x: i32, y: i32) {
-        self.armed = eligible;
-        self.triggered = false;
-        self.start_x = x;
-        self.start_y = y;
-    }
-
-    /// Returns true exactly once per gesture, when the pointer has moved far
-    /// enough to be a drag instead of a click.
-    fn mouse_move(&mut self, x: i32, y: i32) -> bool {
-        if !self.armed || self.triggered {
-            return false;
-        }
-        let dx = i64::from(x - self.start_x);
-        let dy = i64::from(y - self.start_y);
-        if dx * dx + dy * dy < 6 * 6 {
-            return false;
-        }
-        self.triggered = true;
-        true
-    }
-
-    /// Ends the gesture, returning whether it had shown the shelf.
-    fn button_up(&mut self) -> bool {
-        let released = self.armed && self.triggered;
-        self.armed = false;
-        self.triggered = false;
-        released
-    }
-}
-
-static DRAG_TRACKER: OnceLock<std::sync::Mutex<DragTracker>> = OnceLock::new();
-
-fn drag_tracker() -> &'static std::sync::Mutex<DragTracker> {
-    DRAG_TRACKER.get_or_init(|| std::sync::Mutex::new(DragTracker::default()))
-}
-
-/// Whether the window under a press belongs to Explorer or the desktop, the
-/// sources a Windows file drag normally starts from.
-///
-/// Windows has no global "drag started" notification (macOS has the drag
-/// pasteboard), so a low-level mouse hook watches gestures; this filter keeps
-/// ordinary text/scrollbar drags in other apps from popping the shelf.
-unsafe fn is_file_drag_source(hwnd: HWND) -> bool {
-    let mut current = hwnd;
-    for _ in 0..8 {
-        if current.0.is_null() {
-            break;
-        }
-        let mut class = [0_u16; 64];
-        let len = unsafe { GetClassNameW(current, &mut class) };
-        if len > 0 {
-            let class = String::from_utf16_lossy(&class[..len as usize]);
-            if matches!(
-                class.as_str(),
-                "CabinetWClass" | "ExploreWClass" | "Progman" | "WorkerW" | "SHELLDLL_DefView"
-            ) {
-                return true;
-            }
-        }
-        let parent = unsafe { GetAncestor(current, GA_PARENT) };
-        if parent == current || parent.0.is_null() {
-            break;
-        }
-        current = parent;
-    }
-    false
-}
-
-/// Global low-level mouse hook: detects the start and release of a left-button
-/// drag that began in Explorer or on the desktop. It never blocks input.
-unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0 && DROP_SHELF_ENABLED.load(Ordering::Relaxed) {
-        let message = wparam.0 as u32;
-        if matches!(message, WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP) {
-            let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
-            match message {
-                WM_LBUTTONDOWN => {
-                    let start = unsafe { WindowFromPoint(info.pt) };
-                    let eligible = !start.0.is_null() && unsafe { is_file_drag_source(start) };
-                    let mut tracker = drag_tracker()
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    tracker.button_down(eligible, info.pt.x, info.pt.y);
-                }
-                WM_MOUSEMOVE => {
-                    let triggered = {
-                        let mut tracker = drag_tracker()
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        tracker.mouse_move(info.pt.x, info.pt.y)
-                    };
-                    if triggered {
-                        SHELF_SHOW_REQUESTED.store(true, Ordering::SeqCst);
-                    }
-                }
-                WM_LBUTTONUP => {
-                    let released = {
-                        let mut tracker = drag_tracker()
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        tracker.button_up()
-                    };
-                    if released {
-                        SHELF_RELEASE_REQUESTED.store(true, Ordering::SeqCst);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    unsafe { CallNextHookEx(None, code, wparam, lparam) }
-}
-
-/// Consumes the show request produced by a detected file drag.
+/// Consumes the request to show the quick-send shelf.
 pub fn take_shelf_show_request() -> bool {
     SHELF_SHOW_REQUESTED.swap(false, Ordering::SeqCst)
 }
 
-/// Consumes the mouse-release request that ends a file drag.
+/// Consumes the diagnostic shelf release request.
 pub fn take_shelf_release_request() -> bool {
     SHELF_RELEASE_REQUESTED.swap(false, Ordering::SeqCst)
 }
@@ -221,27 +358,41 @@ pub fn quit_requested() -> bool {
     QUIT_REQUESTED.load(Ordering::SeqCst)
 }
 
-/// Requests an ordinary GPUI shutdown. The main-thread poller consumes this
-/// flag and calls `cx.quit()`; posting `WM_QUIT` from the tray thread skips
-/// window teardown and can hang while the quick-send shelf is alive.
-pub(crate) fn request_app_quit() {
-    QUIT_REQUESTED.store(true, Ordering::SeqCst);
-    APP_QUIT_REQUESTED.store(true, Ordering::SeqCst);
-}
-
-/// Consumes a tray-initiated application quit request on the GPUI thread.
-pub fn take_app_quit_request() -> bool {
-    APP_QUIT_REQUESTED.swap(false, Ordering::SeqCst)
-}
-
-/// Requests the main-thread poller to hide the quick-send shelf.
-pub(crate) fn request_shelf_close() {
-    SHELF_CLOSE_REQUESTED.store(true, Ordering::SeqCst);
-}
-
 /// Consumes a pending shelf close request.
 pub fn take_shelf_close_request() -> bool {
     SHELF_CLOSE_REQUESTED.swap(false, Ordering::SeqCst)
+}
+
+/// Updates the anchor of the invisible OLE drag hot zone (EveryDrop-style).
+pub(crate) fn configure_hotzone(position: crate::settings::DropShelfPosition, offset_dips: u16) {
+    crate::drag_hotzone::configure(position, offset_dips);
+}
+
+/// Whether a file drag is currently hovering the hidden hot zone.
+pub(crate) fn drag_hot_active() -> bool {
+    crate::drag_hotzone::active()
+}
+
+/// Takes paths dropped directly onto the hidden hot zone.
+pub(crate) fn take_drag_hot_drop() -> Option<Vec<PathBuf>> {
+    crate::drag_hotzone::take_drop()
+}
+
+/// Keeps the hidden hot zone beneath a visible shelf and back on top when hidden.
+pub(crate) fn notify_shelf_visibility(visible: bool) {
+    crate::drag_hotzone::set_shelf_visible(visible);
+}
+
+/// Asks the tray thread to re-apply the stored hot-zone placement.
+pub(crate) fn refresh_hotzone() {
+    let raw = TRAY_HWND.load(Ordering::SeqCst);
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut core::ffi::c_void);
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_HOTZONE_REFRESH, WPARAM(0), LPARAM(0));
+    }
 }
 
 /// Starts the tray icon thread.
@@ -283,65 +434,261 @@ pub fn is_panel_window_visible() -> bool {
     find_panel_hwnd().is_some_and(|hwnd| unsafe { IsWindowVisible(hwnd).as_bool() })
 }
 
-/// Shows the send shelf fixed in the bottom-right corner of the primary work
-/// area, topmost over normal windows, without taking focus away from the
-/// window the file is being dragged from.
-pub fn show_shelf_window() {
+/// Pure placement for the quick-send shelf inside one monitor work area.
+///
+/// `work` is the monitor work area in physical pixels `(left, top, right,
+/// bottom)`; `scale` is its DPI scale factor. The returned `(x, y, width,
+/// height)` is in physical pixels. The shelf shrinks to fit a work area that
+/// is smaller than its design size, and the bottom lift offset only moves
+/// bottom anchors upward (clamped inside the work area).
+#[must_use]
+pub(crate) fn place_shelf(
+    work: (i32, i32, i32, i32),
+    scale: f32,
+    design_w: f32,
+    design_h: f32,
+    position: crate::settings::DropShelfPosition,
+    offset_dips: u16,
+) -> (i32, i32, i32, i32) {
+    let (left, top, right, bottom) = work;
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    let margin = (12.0 * scale).round().max(0.0) as i32;
+    let work_w = (right - left).max(1);
+    let work_h = (bottom - top).max(1);
+    let width = ((design_w * scale).round().max(1.0) as i32).min((work_w - 2 * margin).max(1));
+    let height = ((design_h * scale).round().max(1.0) as i32).min((work_h - 2 * margin).max(1));
+    let lift = if position.is_bottom() {
+        (f32::from(offset_dips) * scale).round().max(0.0) as i32
+    } else {
+        0
+    };
+    let max_x = (right - margin - width).max(left);
+    let max_y = (bottom - margin - height).max(top);
+    let x = if position.is_right() {
+        right - margin - width
+    } else if matches!(position, crate::settings::DropShelfPosition::TopCenter) {
+        left + (work_w - width) / 2
+    } else {
+        left + margin
+    }
+    .clamp(left, max_x);
+    let y = if position.is_bottom() {
+        bottom - margin - lift - height
+    } else {
+        top + margin
+    }
+    .clamp(top, max_y);
+    (x, y, width, height)
+}
+
+/// Positions the send shelf on the active monitor's work area, honouring the
+/// configured anchor position, bottom lift and per-monitor DPI.
+pub fn position_shelf_window(position: crate::settings::DropShelfPosition, offset_dips: u16) {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    };
     let Some(hwnd) = own_shelf_hwnd() else {
         return;
     };
     unsafe {
-        // Position and size explicitly in physical pixels. `SetWindowPos`
-        // takes the outer window rect, while GPUI lays the view out for the
-        // client area; add the invisible DWM frame so the 360x158 DIP content
-        // fits without clipping.
-        let mut area = RECT::default();
-        let _ = SystemParametersInfoW(
-            SPI_GETWORKAREA,
-            0,
-            Some((&mut area as *mut RECT).cast()),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        );
+        let mut cursor = POINT::default();
+        let monitor = if GetCursorPos(&mut cursor).is_ok() {
+            MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST)
+        } else {
+            windows::Win32::Graphics::Gdi::MonitorFromWindow(
+                hwnd,
+                windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTOPRIMARY,
+            )
+        };
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return;
+        }
+        let area = info.rcWork;
         let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) as f32;
         let scale = if dpi > 0.0 { dpi / 96.0 } else { 1.0 };
-        let width = (crate::drop_shelf::SHELF_W * scale).round() as i32;
-        let height = (crate::drop_shelf::SHELF_H * scale).round() as i32;
+        // Account for the invisible DWM frame so the client area matches the
+        // shelf design size in DIPs after placement.
         let mut outer = RECT::default();
         let mut client = RECT::default();
         let _ = GetWindowRect(hwnd, &mut outer);
         let _ = GetClientRect(hwnd, &mut client);
         let frame_w = ((outer.right - outer.left) - (client.right - client.left)).max(0);
         let frame_h = ((outer.bottom - outer.top) - (client.bottom - client.top)).max(0);
-        let outer_width = width + frame_w;
-        let outer_height = height + frame_h;
-        // Always pin the quick-send shelf to the bottom-right corner of the
-        // primary work area instead of following the last tray click (which
-        // moves into Windows' hidden overflow flyout when collapsed).
-        let margin = (8.0 * scale).round() as i32;
-        let popup_gap = (12.0 * scale).round() as i32;
-        let mut x = area.right - outer_width - popup_gap;
-        let mut y = area.bottom - outer_height - popup_gap;
-        if x < area.left + margin {
-            x = area.left + margin;
-        }
-        if x + outer_width > area.right - margin {
-            x = area.right - outer_width - margin;
-        }
-        if y < area.top + margin {
-            y = area.top + margin;
-        }
-        if y + outer_height > area.bottom - margin {
-            y = area.bottom - outer_height - margin;
-        }
+        let design_w =
+            crate::drop_shelf::SHELF_W + f32::from(i16::try_from(frame_w).unwrap_or(0)) / scale;
+        let design_h =
+            crate::drop_shelf::SHELF_H + f32::from(i16::try_from(frame_h).unwrap_or(0)) / scale;
+        let (x, y, width, height) = place_shelf(
+            (area.left, area.top, area.right, area.bottom),
+            scale,
+            design_w,
+            design_h,
+            position,
+            offset_dips,
+        );
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            width,
+            height,
+            SWP_NOACTIVATE | SWP_NOZORDER,
+        );
+    }
+}
+
+/// Reveal state of the shelf window's DWM accent.
+///
+/// GPUI's `Transparent` appearance installs a DWM accent policy that hides
+/// the DirectComposition surface (only the frame/old pixels stayed visible).
+/// DWM only accepts the accent reset while the window is visible and only
+/// rebuilds the composed surface after an off-screen show/clear/hide cycle
+/// followed by a fresh show, so the very first reveal runs that sequence with
+/// the window parked off-screen (nothing can flash on screen because the
+/// accent still hides the content) and then repositions it at its anchor.
+/// Later reveals reuse the already reset accent.
+///
+/// The raw Win32 calls are posted to the tray thread instead of running
+/// inline on the GPUI thread: calling them from inside the GPUI update cycle
+/// left the composed surface stale, while cross-thread calls are processed
+/// through the normal window-message loop (the same way an external caller
+/// behaves) and make DWM rebuild the surface.
+///
+/// States: 0 = accent present, hidden; 1 = accent present, shown off-screen;
+/// 2 = accent cleared off-screen; 3 = accent cleared, hidden (ready to be
+/// positioned and shown); 4 = accent cleared, shown normally.
+static SHELF_REVEAL_STATE: AtomicU8 = AtomicU8::new(0);
+static SHELF_REVEAL_TICKS: AtomicU8 = AtomicU8::new(0);
+static SHELF_REVEAL_WANTED: AtomicBool = AtomicBool::new(false);
+
+/// Poll ticks (`POLL_INTERVAL`, 60 ms) spent in each reveal stage.
+const REVEAL_SHOW_TICKS: u8 = 4;
+const REVEAL_CLEAR_TICKS: u8 = 8;
+const REVEAL_HIDE_TICKS: u8 = 5;
+
+const SHELF_OP_SHOW_OFFSCREEN: usize = 1;
+const SHELF_OP_CLEAR_ACCENT: usize = 2;
+const SHELF_OP_HIDE: usize = 3;
+const SHELF_OP_SHOW_TOP: usize = 4;
+
+/// Shows the shelf topmost without activating it.
+fn shelf_show_topmost(hwnd: HWND) {
+    unsafe {
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
-            x,
-            y,
-            outer_width,
-            outer_height,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
         );
+    }
+}
+
+/// Executes one raw shelf window operation.
+fn run_shelf_op(op: usize) {
+    let Some(hwnd) = own_shelf_hwnd() else {
+        return;
+    };
+    unsafe {
+        match op {
+            SHELF_OP_SHOW_OFFSCREEN => {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    -4000,
+                    -4000,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+            SHELF_OP_CLEAR_ACCENT => {
+                let _ = crate::appearance::clear_window_composition(hwnd);
+            }
+            SHELF_OP_HIDE => {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            SHELF_OP_SHOW_TOP => shelf_show_topmost(hwnd),
+            _ => {}
+        }
+    }
+}
+
+/// Runs a raw shelf operation on the tray thread, falling back to the caller
+/// when the tray host is not available.
+fn post_shelf_op(op: usize) {
+    let raw = TRAY_HWND.load(Ordering::SeqCst);
+    if raw != 0 {
+        let hwnd = HWND(raw as *mut core::ffi::c_void);
+        unsafe {
+            if PostMessageW(Some(hwnd), WM_SHELF_OP, WPARAM(op), LPARAM(0)).is_ok() {
+                return;
+            }
+        }
+    }
+    run_shelf_op(op);
+}
+
+/// Requests the positioned send shelf to be shown topmost without taking
+/// focus away from the window the file is being dragged from.
+pub fn show_shelf_window() {
+    SHELF_REVEAL_WANTED.store(true, Ordering::SeqCst);
+    match SHELF_REVEAL_STATE.load(Ordering::SeqCst) {
+        4 => post_shelf_op(SHELF_OP_SHOW_TOP),
+        3 => {
+            post_shelf_op(SHELF_OP_SHOW_TOP);
+            SHELF_REVEAL_STATE.store(4, Ordering::SeqCst);
+        }
+        0 => {
+            // Park the window off-screen while the accent still hides the
+            // content; the poll loop clears the accent on a later tick and
+            // hands back control once the surface can be rebuilt.
+            post_shelf_op(SHELF_OP_SHOW_OFFSCREEN);
+            SHELF_REVEAL_TICKS.store(0, Ordering::SeqCst);
+            SHELF_REVEAL_STATE.store(1, Ordering::SeqCst);
+        }
+        _ => {}
+    }
+}
+
+/// Advances the shelf accent reveal by one poll tick. Returns `true` on the
+/// tick the accent reset is settled and the caller should reposition the
+/// (still hidden) shelf at its anchor and call [`show_shelf_window`] again.
+pub fn tick_shelf_reveal() -> bool {
+    if !SHELF_REVEAL_WANTED.load(Ordering::SeqCst) {
+        return false;
+    }
+    let state = SHELF_REVEAL_STATE.load(Ordering::SeqCst);
+    if !matches!(state, 1..=3) {
+        return false;
+    }
+    let ticks = SHELF_REVEAL_TICKS.fetch_add(1, Ordering::SeqCst) + 1;
+    match state {
+        1 if ticks >= REVEAL_SHOW_TICKS => {
+            post_shelf_op(SHELF_OP_CLEAR_ACCENT);
+            SHELF_REVEAL_TICKS.store(0, Ordering::SeqCst);
+            SHELF_REVEAL_STATE.store(2, Ordering::SeqCst);
+            false
+        }
+        2 if ticks >= REVEAL_CLEAR_TICKS => {
+            post_shelf_op(SHELF_OP_HIDE);
+            SHELF_REVEAL_TICKS.store(0, Ordering::SeqCst);
+            SHELF_REVEAL_STATE.store(3, Ordering::SeqCst);
+            false
+        }
+        3 if ticks >= REVEAL_HIDE_TICKS => {
+            SHELF_REVEAL_TICKS.store(0, Ordering::SeqCst);
+            true
+        }
+        _ => false,
     }
 }
 
@@ -440,11 +787,15 @@ pub fn fit_own_window_content(
 
 /// Hides the send shelf; the window and its view stay alive for the next drag.
 pub fn hide_shelf_window() {
+    SHELF_REVEAL_WANTED.store(false, Ordering::SeqCst);
+    let state = SHELF_REVEAL_STATE.load(Ordering::SeqCst);
+    SHELF_REVEAL_TICKS.store(0, Ordering::SeqCst);
     if let Some(hwnd) = own_shelf_hwnd() {
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
     }
+    SHELF_REVEAL_STATE.store(if state >= 2 { 3 } else { 0 }, Ordering::SeqCst);
 }
 
 /// Tray thread body: register the class, add the icon, pump messages.
@@ -509,22 +860,22 @@ fn tray_thread(icon_path: PathBuf) {
         eprintln!("[tray] 图标已注册");
         TRAY_HWND.store(hwnd.0 as isize, std::sync::atomic::Ordering::SeqCst);
 
-        // The tray thread owns a message loop, which a low-level mouse hook
-        // needs. The hook only records drag state and never swallows input.
-        let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), Some(hinstance), 0).ok();
-        if mouse_hook.is_none() {
-            eprintln!("<- 全局拖拽监测不可用");
+        // The hidden OLE drop-target hot zone must live on this message-pumping
+        // thread so Explorer/browser drags can reach it. Keep it alive until
+        // the loop exits; dropping revokes the drop target and destroys it.
+        let hotzone = crate::drag_hotzone::create();
+        if hotzone.is_none() {
+            eprintln!("[tray] 拖拽热区注册失败，悬浮岛仅能通过托盘「手动快传」打开");
         }
+        let _hotzone = hotzone;
 
         let mut msg = Default::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        drop(_hotzone);
 
-        if let Some(hook) = mouse_hook {
-            let _ = UnhookWindowsHookEx(hook);
-        }
         nid.uFlags = NOTIFY_ICON_DATA_FLAGS(NIF_MESSAGE.0);
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
     }
@@ -545,6 +896,14 @@ unsafe extern "system" fn tray_wndproc(
         SHELF_RELEASE_REQUESTED.store(true, Ordering::SeqCst);
         return LRESULT(0);
     }
+    if msg == WM_HOTZONE_REFRESH {
+        crate::drag_hotzone::reposition();
+        return LRESULT(0);
+    }
+    if msg == WM_SHELF_OP {
+        run_shelf_op(wparam.0);
+        return LRESULT(0);
+    }
     if msg == WM_POWERBROADCAST && matches!(wparam.0, PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC)
     {
         WAKE_REQUESTED.store(true, Ordering::SeqCst);
@@ -556,7 +915,9 @@ unsafe extern "system" fn tray_wndproc(
                 eprintln!("[tray] 左键消息到达");
                 toggle_panel();
             }
-            WM_RBUTTONUP => unsafe { show_menu(hwnd) },
+            WM_RBUTTONUP if toggle_flyout() => {
+                FLYOUT_DISCOVER_REQUESTED.store(true, Ordering::SeqCst);
+            }
             _ => {}
         }
         return LRESULT(0);
@@ -944,29 +1305,38 @@ pub fn panel_origin_dips() -> Option<(f32, f32)> {
     }
 }
 
-/// Resting position of the send shelf: bottom-right corner of the primary
-/// work area, in DIPs (the same coordinate space as `WindowOptions` bounds).
+/// Initial placement of the send shelf before its window exists: computed
+/// from the primary monitor's work area and system DPI, in DIPs.
 #[must_use]
-pub fn shelf_origin_dips() -> Option<(f32, f32)> {
+pub fn shelf_origin_dips(
+    position: crate::settings::DropShelfPosition,
+    offset_dips: u16,
+) -> Option<(f32, f32)> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO, MonitorFromPoint};
     unsafe {
-        let mut area = RECT::default();
-        let ok = SystemParametersInfoW(
-            SPI_GETWORKAREA,
-            0,
-            Some((&mut area as *mut RECT).cast()),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        let monitor = MonitorFromPoint(
+            POINT { x: 0, y: 0 },
+            windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTOPRIMARY,
         );
-        if !ok.is_ok() {
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
             return None;
         }
+        let area = info.rcWork;
         let dpi = windows::Win32::UI::HiDpi::GetDpiForSystem() as f32;
         let scale = if dpi > 0.0 { dpi / 96.0 } else { 1.0 };
-        let width = crate::drop_shelf::SHELF_W * scale;
-        let height = crate::drop_shelf::SHELF_H * scale;
-        let margin = 12.0 * scale;
-        let x = area.right as f32 - width - margin;
-        let y = area.bottom as f32 - height - margin;
-        Some((x / scale, y / scale))
+        let (x, y, _, _) = place_shelf(
+            (area.left, area.top, area.right, area.bottom),
+            scale,
+            crate::drop_shelf::SHELF_W,
+            crate::drop_shelf::SHELF_H,
+            position,
+            offset_dips,
+        );
+        Some((x as f32 / scale, y as f32 / scale))
     }
 }
 
@@ -1102,51 +1472,6 @@ pub fn set_window_topmost_by_title(title: &str, topmost: bool) -> bool {
     }
 }
 
-/// Right-click menu at the cursor.
-unsafe fn show_menu(tray_hwnd: HWND) {
-    unsafe {
-        let menu = CreatePopupMenu().unwrap_or_default();
-        if menu.is_invalid() {
-            return;
-        }
-        let shelf_visible = is_shelf_window_visible();
-        let _ = AppendMenuW(menu, MENU_ITEM_FLAGS(0), CMD_SHOW, w!("显示面板"));
-        let _ = AppendMenuW(
-            menu,
-            MENU_ITEM_FLAGS(0),
-            CMD_SHELF,
-            if shelf_visible {
-                w!("关闭快传小窗")
-            } else {
-                w!("打开快传小窗")
-            },
-        );
-        let _ = AppendMenuW(menu, MENU_ITEM_FLAGS(0), CMD_QUIT, w!("退出"));
-
-        let mut point = POINT::default();
-        let _ = GetCursorPos(&mut point);
-        let _ = SetForegroundWindow(tray_hwnd);
-        let flags = TRACK_POPUP_MENU_FLAGS(TPM_RETURNCMD.0 | TPM_BOTTOMALIGN.0 | TPM_RIGHTALIGN.0);
-        let chosen = TrackPopupMenuEx(menu, flags.0, point.x, point.y, tray_hwnd, None);
-        let _ = DestroyMenu(menu);
-
-        match if chosen.as_bool() { chosen.0 } else { 0 } as usize {
-            CMD_SHOW => show_panel(),
-            CMD_SHELF => {
-                if shelf_visible {
-                    request_shelf_close();
-                } else {
-                    SHELF_SHOW_REQUESTED.store(true, Ordering::SeqCst);
-                }
-            }
-            CMD_QUIT => {
-                request_app_quit();
-            }
-            _ => {}
-        }
-    }
-}
-
 /// The GPUI panel window handle, if it exists right now.
 ///
 /// Re-enumerates on every call so a recreated window is always found.
@@ -1265,37 +1590,89 @@ fn to_wide(value: &str) -> Vec<u16> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::DragTracker;
+mod flyout_tests {
+    use super::next_flyout_state;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
-    fn drag_requires_threshold_and_fires_once() {
-        let mut tracker = DragTracker::default();
-        tracker.button_down(true, 100, 100);
+    fn stale_focus_or_open_failure_cannot_cancel_later_click() {
+        let opened = next_flyout_state(0, true);
+        let closed = next_flyout_state(opened, false);
+        let reopened = next_flyout_state(closed, true);
+        let state = AtomicU64::new(reopened);
         assert!(
-            !tracker.mouse_move(103, 103),
-            "a tiny jitter is still a click"
+            state
+                .compare_exchange(
+                    opened,
+                    next_flyout_state(opened, false),
+                    Ordering::SeqCst,
+                    Ordering::SeqCst
+                )
+                .is_err()
         );
-        assert!(tracker.mouse_move(106, 100));
-        assert!(
-            !tracker.mouse_move(140, 140),
-            "the shelf is shown only once"
+        assert_eq!(state.load(Ordering::SeqCst), reopened);
+    }
+}
+
+#[cfg(test)]
+mod shelf_geometry_tests {
+    use super::place_shelf;
+    use crate::settings::DropShelfPosition;
+
+    #[test]
+    fn shelf_anchors_at_five_positions_with_dpi_and_lift() {
+        let work = (0, 40, 1920, 1040);
+        // Right-bottom at 100%: 12 DIP margin + 12 DIP lift.
+        assert_eq!(
+            place_shelf(work, 1.0, 360.0, 360.0, DropShelfPosition::BottomRight, 12),
+            (1548, 656, 360, 360)
         );
-        assert!(
-            tracker.button_up(),
-            "the release ends a drag that showed the shelf"
+        assert_eq!(
+            place_shelf(work, 1.0, 360.0, 360.0, DropShelfPosition::BottomLeft, 12),
+            (12, 656, 360, 360)
+        );
+        assert_eq!(
+            place_shelf(work, 1.0, 360.0, 360.0, DropShelfPosition::TopLeft, 12),
+            (12, 52, 360, 360)
+        );
+        assert_eq!(
+            place_shelf(work, 1.0, 360.0, 360.0, DropShelfPosition::TopCenter, 12),
+            (780, 52, 360, 360)
+        );
+        assert_eq!(
+            place_shelf(work, 1.0, 360.0, 360.0, DropShelfPosition::TopRight, 12),
+            (1548, 52, 360, 360)
+        );
+        // 150% DPI scales both the margin, size and lift.
+        assert_eq!(
+            place_shelf(work, 1.5, 360.0, 360.0, DropShelfPosition::BottomRight, 12),
+            (1362, 464, 540, 540)
         );
     }
 
     #[test]
-    fn clicks_and_other_sources_never_trigger_the_shelf() {
-        let mut tracker = DragTracker::default();
-        tracker.button_down(true, 100, 100);
-        assert!(!tracker.mouse_move(102, 101));
-        assert!(!tracker.button_up());
-
-        tracker.button_down(false, 100, 100);
-        assert!(!tracker.mouse_move(200, 200));
-        assert!(!tracker.button_up());
+    fn shelf_shrinks_and_clamps_when_work_area_is_small_or_offset_on_another_monitor() {
+        // Secondary monitor to the right of the primary and a short work area:
+        // height shrinks to fit, the bottom lift clamps to the top edge, and
+        // the width still fits at design size.
+        let work = (1920, 0, 2560, 300);
+        let (x, y, w, h) =
+            place_shelf(work, 1.0, 360.0, 360.0, DropShelfPosition::BottomRight, 400);
+        assert_eq!((x, y, w, h), (2188, 0, 360, 276));
+        // A narrow work area shrinks the width too, keeping both margins.
+        let narrow = (1920, 0, 2200, 300);
+        let (x, y, w, h) = place_shelf(
+            narrow,
+            1.0,
+            360.0,
+            360.0,
+            DropShelfPosition::BottomRight,
+            400,
+        );
+        assert_eq!((x, y, w, h), (1932, 0, 256, 276));
+        // Negative-coordinate monitor on the left/above still clamps inside.
+        let left = (-1280, -200, 0, 700);
+        let (x, y, w, h) = place_shelf(left, 1.0, 360.0, 360.0, DropShelfPosition::TopRight, 12);
+        assert_eq!((x, y, w, h), (-372, -188, 360, 360));
     }
 }
