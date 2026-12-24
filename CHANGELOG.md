@@ -6,6 +6,40 @@ MILocalConnect（原 MiConnectLite）的版本变更记录。格式参考 [Keep 
 
 > 项目已更名为 MILocalConnect，仓库迁移至 [ShiShaojie1003/MILocalConnect](https://github.com/ShiShaojie1003/MILocalConnect)。以下 0.2.1 及更早版本的发布说明、资产文件与下载链接保留原样，指向历史仓库 [CakeAL/mi-connect-lite](https://github.com/CakeAL/mi-connect-lite)。
 
+## [1.0.0] - 2026-12-24
+
+### Added
+
+- **Windows 托盘右键面板**：新增独立托盘面板（`tray_panel.rs`），集中展示小米互传 / LocalSend 双协议设备雷达、已连接的小米设备（可直接投屏）、最近剪贴板（可复制）与主页 / 设置 / 退出入口；支持手动刷新、无系统标题栏与圆角遮罩，面板高度可拖拽调整（320–1200 DIP）并持久化到设置，重开后恢复。
+- **悬浮岛拖放热区**：新增 `drag_hotzone.rs`，在托盘线程注册被动 OLE `IDropTarget` 弹出窗口；拖拽光标经过设置中所选屏幕位置（左上 / 正上 / 右上 / 左下 / 右下，底部位置支持抬升偏移）附近约 72×56 DIP 热区时自动呼出悬浮岛并暂存文件。不使用全局钩子、驱动注入或额外高频轮询；未触发时仍可从托盘面板「手动快传」打开。
+- **悬浮岛完整状态机与真实进度**：悬浮岛支持拖动、暂存（选择小米互传 / LocalSend 设备）、传送（LocalSend 真实字节进度）、完成（2.8 秒后自动隐藏）与失败（重试 / 关闭）状态，取消会清理临时状态；小米互传与 LocalSend 发送结果按请求 ID 关联到对应任务。
+- **侧栏折叠按钮与主题化原生标题栏**：侧栏底部新增「折叠侧栏」按钮，与上方导航图标列对齐（展开与 64px 折叠态一致）；主窗口通过 DWM 将原生标题栏、标题文字与边框绘制为主题色，替代透明标题栏。
+- **剪贴板完整文本事件**：`NativeEvent` 的剪贴板发送事件新增完整文本字段，界面可直接展示与复制同步历史，无需再次读取系统剪贴板。
+- **Windows 图标生成脚本**：`scripts/generate-windows-icon.py` 改为从 `assets/app.svg` 渲染 `logo.png` 与 16–256px 多尺寸 `icon.ico`，SVG 变化时不会静默留下过期图标；补充 `lab-*` 线性图标集。
+
+### Changed
+
+- **Windows 界面细节重做**：重写 `app.rs` / `ui.rs` / `drop_shelf.rs` 的页面、组件与滚动布局，统一浅色 / 深色主题、图标与间距；设备雷达未知小米设备统一使用手机图标；修复导航、日志浮层与滚动区域的多处交互问题。
+- **托盘面板高度拖拽**：改为单次同步 `SetWindowPos` 同时调整位置与高度（底边锚定、按屏幕工作区限高），拖拽期间以 8ms 间隔读取光标与鼠标按键状态，解决不跟手与松手事件丢失问题。
+- **悬浮岛首次显示**：首次显示改为经托盘线程离屏显示、清除 DWM accent 后再定位显示，修复透明失效导致悬浮岛不可见的问题。
+
+### Fixed
+
+- 修复托盘面板残留系统标题栏与 Win11 圆角遮罩裁切内容的问题。
+- 修复托盘面板刷新、设置页服务控制与悬浮岛自动隐藏 / 失败重试等交互问题。
+- 修复主面板透明标题栏在浅色主题下出现黑色标题条的问题。
+
+### 已知限制
+
+- 悬浮岛在部分传输场景下可能提前隐藏的问题尚未定位，1.0.0 未确认修复。
+- Windows 悬浮岛拖放热区仅覆盖所选屏幕位置附近约 72×56 DIP 的区域，不是全局任意拖拽检测；真实桌面拖拽、多显示器与高 DPI 现场验收仍有限。
+- macOS 端未随本版本变更，版本号仍为 0.3.0。
+
+### 下载
+
+- Windows 11（x86_64）：[MILocalConnect-1.0.0-windows-x86_64.zip](https://github.com/ShiShaojie1003/MILocalConnect/releases/download/v1.0.0/MILocalConnect-1.0.0-windows-x86_64.zip)
+- 校验文件：[SHA256SUMS.txt](https://github.com/ShiShaojie1003/MILocalConnect/releases/download/v1.0.0/SHA256SUMS.txt)
+
 ## [0.3.0] - 2026-12-23
 
 ### Added
