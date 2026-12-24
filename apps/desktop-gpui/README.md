@@ -19,7 +19,7 @@
 - `src/app.rs`：`RootView` 状态、分页（互传 / 剪贴板 / 账号 / 设置）、服务事件轮询、通知/验证码展示与空闲工作集回收。
 - `src/service.rs`、`src/login.rs`：后台接收/发现线程与进程内 Passport 扫码登录。
 - `src/mirror/`、`src/camera/`：Media Foundation 解码与 D3D11 直出、覆盖窗口（`overlay.rs`）、音频、输入映射、独立应用选择器和诊断日志。
-- `src/tray.rs`、`src/drop_shelf.rs`、`src/ui.rs`、`src/input.rs`：Win32 托盘、托盘快传小窗、WinUI 3 / Fluent 2 自绘组件与 IME 文本输入。
+- `src/tray.rs`、`src/tray_panel.rs`、`src/drop_shelf.rs`、`src/drag_hotzone.rs`、`src/ui.rs`、`src/appearance.rs`、`src/input.rs`：Win32 托盘、托盘右键面板（小米互传 / LocalSend 双协议设备雷达、已连接小米设备、最近剪贴板、主页/设置/退出）、悬浮岛（暂存文件、选择设备、真实进度与结果）、悬浮岛拖放热区、自绘组件与浅深主题、IME 文本输入。
 - `src/settings.rs`、`src/logger.rs`、`src/update.rs`、`src/autostart.rs`、`src/trust.rs`、`src/ble.rs`：设置持久化、2 MiB 轮转日志、更新检查、登录项、Windows Hello 与 BLE 扫描。
 
 ## 界面规范（WinUI 3 / Fluent 2）
@@ -71,7 +71,13 @@ powershell -ExecutionPolicy Bypass -File gate.ps1
 
 它执行主 workspace 的 `cargo fmt --all --check`、`cargo clippy --locked --workspace --all-targets -- -D warnings`、`cargo test --locked --workspace`，以及本目录的 `cargo fmt --all --check`、`cargo clippy --locked --all-targets --features headless-tests -- -D warnings`、`cargo test --locked --features headless-tests`。
 
-2026-12-17 在 Windows 本机实测该门禁全部通过；壳测试 101 项中 97 项通过、4 项默认忽略（联网扫码 1 项，手动性能/HEVC 样本探测 3 项）。无头测试使用 GPUI `TestAppContext` 绘制真实 `RootView`，断言几何、主题与点击命中，不弹出真实窗口；测试进程把 `APPDATA` 指向临时目录，不会读写用户设置。
+2026-12-23 本目录的 fmt / clippy / 无头测试均通过；壳测试 137 项中 133 项通过、4 项默认忽略（联网扫码 1 项，手动性能/HEVC 样本探测 3 项）。无头测试使用 GPUI `TestAppContext` 绘制真实 `RootView`，断言几何、主题与点击命中，不弹出真实窗口；测试进程把 `APPDATA` 指向临时目录，不会读写用户设置。
+
+## 悬浮岛与拖放热区
+
+- 悬浮岛默认隐藏；可见状态为拖动、暂存（展开「选择设备」列表）、传送（真实进度）、完成（短暂提示后隐藏）、失败（重试 / 关闭），取消会清理临时状态。
+- 自动呼出参考 EveryDrop 的被动拖放思路：`src/drag_hotzone.rs` 在托盘线程创建一个不可见的置顶弹出窗口（`WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED`，`LWA_ALPHA` = 1）并注册为 OLE `IDropTarget`，由拖拽光标经过设置锚点附近约 72×56 DIP 热区时的 `DragEnter / DragOver / DragLeave / Drop` 驱动；不安装全局钩子、不做驱动注入，也不增加额外高频轮询（沿用既有 60ms 服务轮询读取原子状态）。
+- 限制：热区只覆盖设置中所选屏幕角落/边缘附近的一小块区域，不是全局任意拖拽检测，也不支持把文件拖到屏幕任意位置自动呼出；未触发时仍可从托盘右键面板的「手动快传」打开悬浮岛。真实 Windows 桌面拖拽、多显示器与高 DPI 现场验收尚未完成，当前仅有无头测试覆盖状态机和热区矩形计算。
 
 ```powershell
 cd apps\desktop-gpui

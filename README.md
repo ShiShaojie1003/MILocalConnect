@@ -13,7 +13,7 @@
 - 小米账号扫码登录、云端设备证书与同账号免确认互认；也可关闭账号模式，改由手机确认接收。
 - 双向文件互传：手机 → 电脑自动接收；电脑 → 手机主动发送，支持多文件、文件夹、自定义接收目录和传输历史。
 - Windows 客户端兼容 **LocalSend v2**：可在设备雷达中发现、发送和接收同一局域网内 LocalSend 设备的文件（HTTPS 自签证书按指纹固定，与小米互传协议相互独立、可分别启停）。
-- 支持面板拖拽发送；macOS 另有***屏幕顶部全局拖拽发送框***，Windows 在面板隐藏时通过托盘快传小窗拖拽发送。
+- 支持面板拖拽发送；macOS 另有***屏幕顶部全局拖拽发送框***，Windows 通过托盘「手动快传」或把文件拖到所配置屏幕位置附近的拖放热区呼出**悬浮岛**（暂存文件、选择设备、显示真实进度）。
 
 **剪贴板与通知**
 - 跨设备剪贴板实时双向同步（当前为短文本，≤ 3072 字节）：自动重连、敏感内容过滤、防回环与同步日志。
@@ -130,7 +130,7 @@ powershell -ExecutionPolicy Bypass -File apps\desktop-gpui\build.ps1 -Release
 - 剪贴板同步目前只支持短文本（≤ 3072 字节）；超长文本与图片的按需拉取尚未完善。
 - 使用 `MILocalConnect.app` 或 `mcl native-*` 前，请退出官方「小米互联服务.app」，避免竞争 mDNS 身份与端口。
 - Windows 的 HEVC 投屏与手机相机依赖系统已安装的 Media Foundation HEVC 解码器（OEM HEVC 视频扩展或显卡 MFT）；缺少 HEVC 组件时，应用会在启动媒体功能时提示并可一键跳转 Microsoft Store。
-- Windows 的 OBS 桥接只提供本地 HTTP MPEG-TS 拉流，不像 macOS 支持 OBS Virtual Camera 直推；Windows 无法在无驱动的情况下全局接管系统三指手势，且从浏览器或第三方文件管理器拖起文件不会自动弹出托盘快传小窗。完整差异见 [Windows 客户端](docs/windows-port.md)。
+- Windows 的 OBS 桥接只提供本地 HTTP MPEG-TS 拉流，不像 macOS 支持 OBS Virtual Camera 直推；Windows 无法在无驱动的情况下全局接管系统三指手势；悬浮岛自动呼出依赖拖放热区：仅当拖拽光标经过设置中所选屏幕角落/边缘附近约 72×56 DIP 的小热区时触发，不是全局任意拖拽检测（不使用全局钩子、驱动注入或额外高频轮询），未触发时仍可从托盘右键面板的「手动快传」打开。完整差异见 [Windows 客户端](docs/windows-port.md)。
 
 ## 来源与致谢
 
