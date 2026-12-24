@@ -114,6 +114,9 @@ pub enum NativeEvent {
         channel: String,
         /// Truncated UTF-8 preview of the clipboard text that was sent.
         preview: String,
+        /// Full UTF-8 clipboard text that was actually sent, for host-side
+        /// history and copy without re-reading the live pasteboard.
+        text: String,
     },
     /// Remote phone requested `MiTrustService` biometric bind or Touch ID unlock signing.
     TrustAuthRequest {

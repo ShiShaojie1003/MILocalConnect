@@ -3064,7 +3064,8 @@ impl Link {
         pkt: &ClipPacket,
         on_event: Option<&dyn Fn(crate::NativeEvent)>,
     ) {
-        let preview = clipboard_packet_preview(pkt);
+        let full_text = pkt.plain_text().unwrap_or_default();
+        let preview = truncate_preview(&full_text, CLIPBOARD_PREVIEW_CHARS);
         if let Some(mesh) = &mut self.mesh
             && mesh.synced
             && let Ok(msg) = BroadcastMessage::decode(&pkt.base, &pkt.extend)
@@ -3086,6 +3087,7 @@ impl Link {
                                         sequence: pkt.sequence,
                                         channel: "mesh".to_owned(),
                                         preview: preview.clone(),
+                                        text: full_text.clone(),
                                     });
                                 }
                             }
@@ -3124,6 +3126,7 @@ impl Link {
                                 sequence: pkt.sequence,
                                 channel: "channel".to_owned(),
                                 preview: preview.clone(),
+                                text: full_text.clone(),
                             });
                         }
                     }

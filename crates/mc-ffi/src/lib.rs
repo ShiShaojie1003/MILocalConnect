@@ -2757,6 +2757,7 @@ mod tests {
             sequence,
             channel: "test".to_owned(),
             preview: format!("clipboard {sequence}"),
+            text: format!("clipboard {sequence}"),
         }
     }
 

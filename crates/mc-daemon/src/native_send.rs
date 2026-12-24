@@ -953,6 +953,7 @@ pub(crate) fn sync_clipboard_with_bridge_and_events<P: Pasteboard>(
                                     sequence: pkt.sequence,
                                     channel: "mesh".to_owned(),
                                     preview: crate::receive_probe::clipboard_packet_preview(&pkt),
+                                    text: pkt.plain_text().unwrap_or_default(),
                                 });
                             }
                             println!(
@@ -1064,6 +1065,7 @@ pub(crate) fn sync_clipboard_with_bridge_and_events<P: Pasteboard>(
                             sequence: pkt.sequence,
                             channel: "mesh".to_owned(),
                             preview: crate::receive_probe::clipboard_packet_preview(&pkt),
+                            text: pkt.plain_text().unwrap_or_default(),
                         });
                     }
                     println!(
@@ -1077,6 +1079,7 @@ pub(crate) fn sync_clipboard_with_bridge_and_events<P: Pasteboard>(
                         sequence: pkt.sequence,
                         channel: "channel".to_owned(),
                         preview: crate::receive_probe::clipboard_packet_preview(&pkt),
+                        text: pkt.plain_text().unwrap_or_default(),
                     });
                 }
                 println!("-> pushed local clipboard update (seq {})", pkt.sequence);
