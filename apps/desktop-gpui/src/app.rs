@@ -1925,8 +1925,12 @@ impl RootView {
                         view.open_app_from_notification(activation, cx);
                         changed = true;
                     }
-                    if let Some(tab) = crate::screenshot::take_tab_request() {
-                        view.stage_screenshot(tab, cx);
+                    if let Some((tab, section)) = crate::screenshot::take_page_request() {
+                        view.stage_screenshot(tab, section, cx);
+                        changed = true;
+                    }
+                    if let Some(shelf) = crate::screenshot::take_shelf_request() {
+                        view.stage_screenshot_shelf(shelf, cx);
                         changed = true;
                     }
                     if crate::screenshot::finished() {
@@ -4330,90 +4334,148 @@ impl RootView {
         self.demo || self.service.is_running()
     }
 
-    /// Stages the README scene on `tab` for the off-screen screenshot mode.
+    /// Seeds the representative README scene once for the screenshot pass.
     ///
-    /// The first call replaces the live state with a representative one — a
-    /// running receiver, a same-account phone, a few transfers, sync active —
-    /// so the pictures show the panel as it looks in use, without needing a
-    /// real device. Later calls only switch tabs (with the usual fade).
-    pub fn stage_screenshot(&mut self, tab: u8, cx: &mut Context<Self>) {
-        if !self.demo {
-            self.demo = true;
-            self.status = Status::Running(60562);
-            self.did = "1A2B3C4D".to_owned();
-            self.account_hash = "8888".to_owned();
-            self.account_name = Some("138****8888".to_owned());
-            self.peers = vec![Peer {
-                did: "28DD5FF0".to_owned(),
-                name: "Xiaomi 16".to_owned(),
-                ip: "192.168.1.2".to_owned(),
-                port: 288,
-                same_account: true,
-                device_type: None,
-                source: mc_core::peers::PeerSource::Discovery,
-            }];
-            self.transfers = vec![
-                Transfer {
-                    direction: Direction::Inbound,
-                    name: "IMG_20241215_083012.jpg".to_owned(),
-                    size: "3.4 MB".to_owned(),
-                    peer: None,
-                    path: None,
-                },
-                Transfer {
-                    direction: Direction::Outbound,
-                    name: "年度总结.pdf".to_owned(),
-                    size: "1.2 MB".to_owned(),
-                    peer: Some("Xiaomi 16".to_owned()),
-                    path: None,
-                },
-                Transfer {
-                    direction: Direction::Inbound,
-                    name: "会议纪要.docx".to_owned(),
-                    size: "86 KB".to_owned(),
-                    peer: None,
-                    path: None,
-                },
-            ];
-            self.clipboard_logs = vec![
-                ClipboardLog {
-                    direction: ClipboardDirection::Incoming,
-                    summary: "来自 28DD5FF0（18 字）".to_owned(),
-                    detail: "明天 10 点开会，会议室 A302".to_owned(),
-                    peer_name: Some("Xiaomi 16".to_owned()),
-                    complete: true,
-                    observed_at: None,
-                },
-                ClipboardLog {
-                    direction: ClipboardDirection::Outgoing,
-                    summary: "同步至手机（mesh #7）".to_owned(),
-                    detail: "https://github.com/ShiShaojie1003/MILocalConnect".to_owned(),
-                    peer_name: None,
-                    complete: false,
-                    observed_at: None,
-                },
-                ClipboardLog {
-                    direction: ClipboardDirection::Incoming,
-                    summary: "来自 28DD5FF0（5 字）".to_owned(),
-                    detail: "周末愉快！".to_owned(),
-                    peer_name: Some("Xiaomi 16".to_owned()),
-                    complete: true,
-                    observed_at: None,
-                },
-            ];
-            self.settings.inbox_dir = Some(r"C:\Users\you\Downloads".to_owned());
-            self.settings.notification_sync = true;
-            self.notification_sync = NotificationSync {
-                state: "active".to_owned(),
-                subscribed_count: 12,
-                message: String::new(),
-            };
-            self.reveal();
+    /// A running receiver, a same-account Xiaomi phone, one LocalSend peer, a
+    /// few transfers and clipboard rows, notification sync active — so the
+    /// pictures show the panel as it looks in use without needing a device.
+    fn seed_screenshot_demo(&mut self, cx: &mut Context<Self>) {
+        if self.demo {
+            return;
         }
+        self.demo = true;
+        self.status = Status::Running(60562);
+        self.did = "1A2B3C4D".to_owned();
+        self.account_hash = "8888".to_owned();
+        self.account_name = Some("138****8888".to_owned());
+        self.settings.device_name = "DESKTOP-DEMO".to_owned();
+        self.device_name_input
+            .update(cx, |input, cx| input.set_text("DESKTOP-DEMO", cx));
+        self.peers = vec![Peer {
+            did: "28DD5FF0".to_owned(),
+            name: "Xiaomi 16".to_owned(),
+            ip: "192.168.1.2".to_owned(),
+            port: 288,
+            same_account: true,
+            device_type: None,
+            source: mc_core::peers::PeerSource::Discovery,
+        }];
+        self.connected_peers = vec!["28DD5FF0".to_owned()];
+        self.localsend.peers = vec![crate::localsend::Peer {
+            device: mc_localsend::protocol::RemoteDevice {
+                info: mc_localsend::DeviceInfo {
+                    alias: "Galaxy S24".to_owned(),
+                    version: "2.2".to_owned(),
+                    device_model: Some("SM-S921".to_owned()),
+                    device_type: "mobile".to_owned(),
+                    fingerprint: "A1B2C3D4E5F6".to_owned(),
+                    port: mc_localsend::protocol::DEFAULT_PORT,
+                    protocol: "https".to_owned(),
+                    download: false,
+                },
+                ip: "192.168.1.50".to_owned(),
+                port: mc_localsend::protocol::DEFAULT_PORT,
+                protocol: "https".to_owned(),
+            },
+            seen_at: Instant::now(),
+            last_error: None,
+        }];
+        self.localsend.port = Some(mc_localsend::protocol::DEFAULT_PORT);
+        self.transfers = vec![
+            Transfer {
+                direction: Direction::Inbound,
+                name: "IMG_20241215_083012.jpg".to_owned(),
+                size: "3.4 MB".to_owned(),
+                peer: None,
+                path: None,
+            },
+            Transfer {
+                direction: Direction::Outbound,
+                name: "年度总结.pdf".to_owned(),
+                size: "1.2 MB".to_owned(),
+                peer: Some("Xiaomi 16".to_owned()),
+                path: None,
+            },
+            Transfer {
+                direction: Direction::Inbound,
+                name: "会议纪要.docx".to_owned(),
+                size: "86 KB".to_owned(),
+                peer: None,
+                path: None,
+            },
+        ];
+        self.clipboard_logs = vec![
+            ClipboardLog {
+                direction: ClipboardDirection::Incoming,
+                summary: "来自 28DD5FF0（18 字）".to_owned(),
+                detail: "明天 10 点开会，会议室 A302".to_owned(),
+                peer_name: Some("Xiaomi 16".to_owned()),
+                complete: true,
+                observed_at: None,
+            },
+            ClipboardLog {
+                direction: ClipboardDirection::Outgoing,
+                summary: "同步至手机（mesh #7）".to_owned(),
+                detail: "https://github.com/ShiShaojie1003/MILocalConnect".to_owned(),
+                peer_name: None,
+                complete: false,
+                observed_at: None,
+            },
+            ClipboardLog {
+                direction: ClipboardDirection::Incoming,
+                summary: "来自 28DD5FF0（5 字）".to_owned(),
+                detail: "周末愉快！".to_owned(),
+                peer_name: Some("Xiaomi 16".to_owned()),
+                complete: true,
+                observed_at: None,
+            },
+        ];
+        self.settings.inbox_dir = Some(r"C:\Users\you\Downloads".to_owned());
+        self.settings.notification_sync = true;
+        self.notification_sync = NotificationSync {
+            state: "active".to_owned(),
+            subscribed_count: 12,
+            message: String::new(),
+        };
+        self.notif_permission = crate::tray::NotificationPermission::Enabled;
+        self.reveal();
+    }
+
+    /// Stages one page of the README scene for the off-screen screenshot mode.
+    pub fn stage_screenshot(&mut self, tab: u8, section: Option<u8>, cx: &mut Context<Self>) {
+        self.seed_screenshot_demo(cx);
         let next = Tab::from_index(tab);
         self.tab_previous = self.tab;
         self.tab = next;
+        if let Some(index) = section
+            && let Some(chosen) = SettingsSection::ALL.get(usize::from(index))
+        {
+            self.settings_section = *chosen;
+        }
         self.tab_epoch = self.tab_epoch.wrapping_add(1);
+        cx.notify();
+    }
+
+    /// Stages one quick-send shelf state for the off-screen screenshot mode.
+    ///
+    /// `state`: 1 = staged capsule, 2 = expanded device picker, 3 = LocalSend
+    /// sending with real percentage progress.
+    pub fn stage_screenshot_shelf(&mut self, state: u8, cx: &mut Context<Self>) {
+        self.seed_screenshot_demo(cx);
+        self.shelf_clear_state();
+        self.shelf_files = vec![
+            std::path::PathBuf::from(r"C:\Users\you\Documents\年度总结.pdf"),
+            std::path::PathBuf::from(r"C:\Users\you\Pictures\IMG_20241215_083012.jpg"),
+        ];
+        match state {
+            2 => self.shelf_expanded = true,
+            3 => {
+                self.shelf_local_task = Some("demo-shelf-task".to_owned());
+                self.shelf_progress = Some((3_200_000, 8_400_000));
+            }
+            _ => {}
+        }
+        self.show_shelf_at_anchor();
         cx.notify();
     }
 
@@ -7467,7 +7529,13 @@ impl RootView {
         let refresh_all = cx.listener(|this, _, _window, cx| {
             let _ = this.refresh_all_protocols(cx);
         });
-        let log_path = crate::logger::log_path();
+        let log_path = if self.demo {
+            std::path::PathBuf::from(
+                r"C:\Users\you\AppData\Local\MILocalConnect\milocalconnect.log",
+            )
+        } else {
+            crate::logger::log_path()
+        };
         let local_detail = if self.localsend.is_running() {
             format!(
                 "HTTPS 端口 {} · 指纹 {}",

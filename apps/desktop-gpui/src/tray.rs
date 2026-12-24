@@ -145,6 +145,46 @@ fn own_flyout_hwnd() -> Option<HWND> {
     (pid == std::process::id() && !hwnd.0.is_null()).then_some(hwnd)
 }
 
+/// The tray flyout window belonging to this process, for the screenshot pass.
+pub(crate) fn find_flyout_hwnd() -> Option<HWND> {
+    own_flyout_hwnd()
+}
+
+/// Requests the tray flyout for the screenshot pass, which has no tray icon.
+pub(crate) fn request_flyout_for_screenshot() {
+    let _ = FLYOUT_DESIRED.try_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
+        Some(next_flyout_state(state, true))
+    });
+}
+
+/// Shows the tray flyout off-screen without focusing it (screenshot pass).
+pub(crate) fn show_flyout_window_for_screenshot() -> bool {
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    let Some(hwnd) = own_flyout_hwnd() else {
+        return false;
+    };
+    unsafe {
+        let _ = crate::appearance::set_window_corner(hwnd, false);
+        let dpi = GetDpiForWindow(hwnd) as f32;
+        let scale = if dpi > 0.0 { dpi / 96.0 } else { 1.0 };
+        let width = (FLYOUT_W * scale).round().max(1.0) as i32;
+        let height = (f32::from(crate::settings::Settings::load().effective_tray_panel_height())
+            * scale)
+            .round()
+            .max(1.0) as i32;
+        SetWindowPos(
+            hwnd,
+            None,
+            -6000,
+            -6000,
+            width,
+            height,
+            SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
+        )
+        .is_ok()
+    }
+}
+
 /// Shows the tray flyout anchored above the cursor within the work area.
 pub fn show_flyout_window() -> bool {
     let Some(hwnd) = own_flyout_hwnd() else {
@@ -422,6 +462,11 @@ fn own_shelf_hwnd() -> Option<HWND> {
     (pid == std::process::id() && !hwnd.0.is_null()).then_some(hwnd)
 }
 
+/// The quick-send shelf window belonging to this process, for the screenshot pass.
+pub(crate) fn find_shelf_hwnd() -> Option<HWND> {
+    own_shelf_hwnd()
+}
+
 /// Whether the drag-and-drop shelf is currently on screen.
 #[must_use]
 pub fn is_shelf_window_visible() -> bool {
@@ -490,6 +535,20 @@ pub fn position_shelf_window(position: crate::settings::DropShelfPosition, offse
     let Some(hwnd) = own_shelf_hwnd() else {
         return;
     };
+    if crate::screenshot::is_active() {
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                -6000,
+                -6000,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        return;
+    }
     unsafe {
         let mut cursor = POINT::default();
         let monitor = if GetCursorPos(&mut cursor).is_ok() {

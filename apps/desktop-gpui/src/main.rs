@@ -233,7 +233,12 @@ pub(crate) fn reconcile_flyout(cx: &mut App) {
                 Ok(handle) => {
                     FLYOUT.with(|state| *state.borrow_mut() = FlyoutState::Open(handle));
                     let revision = tray::flyout_revision();
-                    if revision & 1 != 0 && !tray::show_flyout_window() {
+                    let shown = if crate::screenshot::is_active() {
+                        tray::show_flyout_window_for_screenshot()
+                    } else {
+                        tray::show_flyout_window()
+                    };
+                    if revision & 1 != 0 && !shown {
                         eprintln!("<- 无法显示或激活托盘面板");
                         tray::dismiss_flyout_revision(revision);
                     }
@@ -358,11 +363,6 @@ fn main() {
                 let panel = panel.await.expect("open the MILocalConnect panel");
                 let _ = PANEL_HANDLE.set(panel);
 
-                if let Some(dir) = screenshot_dir {
-                    tray::bind_process_id();
-                    screenshot::spawn(dir);
-                    return;
-                }
                 if let Ok(root) = panel.entity(cx) {
                     let (shelf_x, shelf_y) = tray::shelf_origin_dips(
                         settings::DropShelfPosition::default(),
@@ -403,6 +403,12 @@ fn main() {
                         }
                         Err(error) => eprintln!("<- 无法创建快速发送小窗：{error}"),
                     }
+                }
+                if let Some(dir) = screenshot_dir {
+                    tray::bind_process_id();
+                    screenshot::mark_active();
+                    screenshot::spawn(dir);
+                    return;
                 }
                 if let Err(error) = tray::start() {
                     eprintln!("<- 托盘图标不可用：{error}");
