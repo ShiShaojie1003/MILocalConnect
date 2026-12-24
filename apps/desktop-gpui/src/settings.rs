@@ -4,6 +4,88 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+/// Where the manual quick-send shelf is anchored on the active monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DropShelfPosition {
+    /// Left edge, top of the work area.
+    TopLeft,
+    /// Horizontally centred at the top of the work area.
+    TopCenter,
+    /// Right edge, top of the work area.
+    TopRight,
+    /// Left edge, above the bottom work-area edge (plus lift offset).
+    BottomLeft,
+    /// Right edge, above the bottom work-area edge (plus lift offset).
+    #[default]
+    BottomRight,
+}
+
+impl DropShelfPosition {
+    /// All choices in Settings navigation order.
+    pub const ALL: [Self; 5] = [
+        Self::TopLeft,
+        Self::TopCenter,
+        Self::TopRight,
+        Self::BottomLeft,
+        Self::BottomRight,
+    ];
+
+    /// Human-readable label in Settings.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::TopLeft => "左上",
+            Self::TopCenter => "正上",
+            Self::TopRight => "右上",
+            Self::BottomLeft => "左下",
+            Self::BottomRight => "右下",
+        }
+    }
+
+    /// Stable selector suffix used by UI tests.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::TopLeft => "top-left",
+            Self::TopCenter => "top-center",
+            Self::TopRight => "top-right",
+            Self::BottomLeft => "bottom-left",
+            Self::BottomRight => "bottom-right",
+        }
+    }
+
+    /// Whether the anchor sits at the bottom edge (so the lift offset applies).
+    #[must_use]
+    pub const fn is_bottom(self) -> bool {
+        matches!(self, Self::BottomLeft | Self::BottomRight)
+    }
+
+    /// Whether the anchor sits at the right edge.
+    #[must_use]
+    pub const fn is_right(self) -> bool {
+        matches!(self, Self::TopRight | Self::BottomRight)
+    }
+}
+
+/// Minimum allowed bottom lift offset in DIPs.
+pub const MIN_DROP_SHELF_OFFSET: u16 = 0;
+/// Maximum allowed bottom lift offset in DIPs.
+pub const MAX_DROP_SHELF_OFFSET: u16 = 400;
+/// Default bottom lift offset in DIPs.
+pub const fn default_drop_shelf_offset() -> u16 {
+    12
+}
+
+/// Minimum tray flyout height in DIPs (header, radar and footer stay usable).
+pub const MIN_TRAY_PANEL_HEIGHT: u16 = 320;
+/// Maximum tray flyout height in DIPs.
+pub const MAX_TRAY_PANEL_HEIGHT: u16 = 1200;
+/// Default tray flyout height in DIPs.
+pub const fn default_tray_panel_height() -> u16 {
+    700
+}
+
 /// User preferences stored as JSON under the roaming app-data directory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -39,13 +121,28 @@ pub struct Settings {
     /// (`notifi_trans`, same-account phones only). Off by default: the phone
     /// must approve the subscription on first use.
     pub notification_sync: bool,
-    /// Whether dragging files from Explorer pops the floating quick-send shelf.
-    #[serde(default = "default_true")]
+    /// Legacy automatic-drag preference; the manual shelf does not depend on it.
+    #[serde(default)]
     pub drop_shelf_enabled: bool,
+    /// Anchor corner/edge of the quick-send shelf within the monitor work area.
+    #[serde(default)]
+    pub drop_shelf_position: DropShelfPosition,
+    /// Extra lift from the bottom work-area edge in DIPs for bottom anchors.
+    #[serde(default = "default_drop_shelf_offset")]
+    pub drop_shelf_offset: u16,
     /// Whether clicking outside the main panel dismisses it like a Win11
     /// flyout. Disable this to keep the panel open while working in other apps.
     #[serde(default = "default_true")]
     pub hide_panel_on_blur: bool,
+    /// Expanded sidebar width in device-independent pixels, clamped to 64–320.
+    #[serde(default = "default_sidebar_width")]
+    pub sidebar_width: u16,
+    /// Whether the sidebar is displayed in its compact form.
+    #[serde(default)]
+    pub sidebar_collapsed: bool,
+    /// User-chosen tray flyout height in DIPs, clamped to 320–1200.
+    #[serde(default = "default_tray_panel_height")]
+    pub tray_panel_height: u16,
     /// Preferred phone short DID pinned by the user, sorted first and used by
     /// the quick-send shelf and clipboard auto-connect.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -73,6 +170,10 @@ pub struct Settings {
 
 const fn default_true() -> bool {
     true
+}
+
+const fn default_sidebar_width() -> u16 {
+    228
 }
 
 const fn is_true(value: &bool) -> bool {
@@ -120,8 +221,13 @@ impl Default for Settings {
             inbox_dir: None,
             listen_port: default_listen_port(),
             notification_sync: false,
-            drop_shelf_enabled: true,
+            drop_shelf_enabled: false,
+            drop_shelf_position: DropShelfPosition::default(),
+            drop_shelf_offset: default_drop_shelf_offset(),
             hide_panel_on_blur: true,
+            sidebar_width: default_sidebar_width(),
+            sidebar_collapsed: false,
+            tray_panel_height: default_tray_panel_height(),
             pinned_did: None,
             use_account: true,
             app_display_scale: default_app_display_scale(),
@@ -201,6 +307,26 @@ impl Settings {
         self.mirror_default_volume.clamp(0.0, 1.0)
     }
 
+    /// Expanded sidebar width constrained to the supported layout range.
+    #[must_use]
+    pub fn effective_sidebar_width(&self) -> u16 {
+        self.sidebar_width.clamp(64, 320)
+    }
+
+    /// Bottom lift offset constrained to the supported range.
+    #[must_use]
+    pub fn effective_drop_shelf_offset(&self) -> u16 {
+        self.drop_shelf_offset
+            .clamp(MIN_DROP_SHELF_OFFSET, MAX_DROP_SHELF_OFFSET)
+    }
+
+    /// Tray flyout height constrained to the supported layout range.
+    #[must_use]
+    pub fn effective_tray_panel_height(&self) -> u16 {
+        self.tray_panel_height
+            .clamp(MIN_TRAY_PANEL_HEIGHT, MAX_TRAY_PANEL_HEIGHT)
+    }
+
     /// One-time migration of files written by older versions.
     ///
     /// * Revision 0 persisted a muted `mirror_default_volume: 0.0` default;
@@ -222,6 +348,9 @@ impl Settings {
             self.settings_revision = SETTINGS_REVISION;
         }
         self.mirror_default_volume = self.effective_mirror_volume();
+        self.sidebar_width = self.effective_sidebar_width();
+        self.drop_shelf_offset = self.effective_drop_shelf_offset();
+        self.tray_panel_height = self.effective_tray_panel_height();
     }
 }
 
@@ -237,6 +366,51 @@ pub const fn default_listen_port() -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidebar_settings_round_trip_and_legacy_defaults() {
+        let legacy: Settings = serde_json::from_str(r#"{"sidebar_width":275}"#).unwrap();
+        assert!(!legacy.sidebar_collapsed);
+        assert_eq!(legacy.effective_sidebar_width(), 275);
+        let missing: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(missing.effective_sidebar_width(), 228);
+        let mut settings = legacy;
+        settings.sidebar_collapsed = true;
+        let json = serde_json::to_string(&settings).unwrap();
+        let restored: Settings = serde_json::from_str(&json).unwrap();
+        assert!(restored.sidebar_collapsed);
+        assert_eq!(restored.effective_sidebar_width(), 275);
+        for (input, expected) in [(0, 64), (321, 320)] {
+            let mut settings: Settings =
+                serde_json::from_str(&format!(r#"{{"sidebar_width":{input}}}"#)).unwrap();
+            settings.migrate();
+            assert_eq!(settings.sidebar_width, expected);
+        }
+    }
+
+    #[test]
+    fn tray_panel_height_round_trips_defaults_and_clamps() {
+        assert_eq!(Settings::default().effective_tray_panel_height(), 700);
+        let legacy: Settings = serde_json::from_str(r#"{"device_name":"old"}"#).unwrap();
+        assert_eq!(legacy.tray_panel_height, 700);
+        assert_eq!(legacy.effective_tray_panel_height(), 700);
+
+        let settings = Settings {
+            tray_panel_height: 860,
+            ..Default::default()
+        };
+        let restored: Settings =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(restored.effective_tray_panel_height(), 860);
+
+        for (input, expected) in [(10, MIN_TRAY_PANEL_HEIGHT), (5000, MAX_TRAY_PANEL_HEIGHT)] {
+            let mut settings: Settings =
+                serde_json::from_str(&format!(r#"{{"tray_panel_height":{input}}}"#)).unwrap();
+            assert_eq!(settings.effective_tray_panel_height(), expected);
+            settings.migrate();
+            assert_eq!(settings.tray_panel_height, expected);
+        }
+    }
 
     #[test]
     fn mirror_volume_defaults_to_full_and_clamps() {
@@ -288,6 +462,37 @@ mod tests {
         assert!(legacy.hide_panel_on_blur);
         let pinned: Settings = serde_json::from_str(r#"{"hide_panel_on_blur":false}"#).unwrap();
         assert!(!pinned.hide_panel_on_blur);
+    }
+
+    #[test]
+    fn drop_shelf_defaults_off_but_preserves_explicit_preference() {
+        assert!(!Settings::default().drop_shelf_enabled);
+        let legacy: Settings = serde_json::from_str(r#"{"device_name":"old"}"#).unwrap();
+        assert!(!legacy.drop_shelf_enabled);
+        let enabled: Settings = serde_json::from_str(r#"{"drop_shelf_enabled":true}"#).unwrap();
+        assert!(enabled.drop_shelf_enabled);
+    }
+
+    #[test]
+    fn drop_shelf_position_and_offset_round_trip_and_clamp() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.drop_shelf_position, DropShelfPosition::BottomRight);
+        assert_eq!(settings.drop_shelf_offset, 12);
+        settings.drop_shelf_position = DropShelfPosition::TopCenter;
+        settings.drop_shelf_offset = 600;
+        let json = serde_json::to_string(&settings).unwrap();
+        let mut restored: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.drop_shelf_position, DropShelfPosition::TopCenter);
+        assert_eq!(restored.effective_drop_shelf_offset(), 400);
+        restored.migrate();
+        assert_eq!(restored.drop_shelf_offset, 400);
+        let legacy: Settings =
+            serde_json::from_str(r#"{"drop_shelf_position":"top-left"}"#).unwrap();
+        assert_eq!(legacy.drop_shelf_position, DropShelfPosition::TopLeft);
+        assert_eq!(legacy.drop_shelf_offset, 12);
+        assert!(DropShelfPosition::BottomLeft.is_bottom());
+        assert!(!DropShelfPosition::TopLeft.is_bottom());
+        assert!(DropShelfPosition::TopRight.is_right());
     }
 
     #[test]

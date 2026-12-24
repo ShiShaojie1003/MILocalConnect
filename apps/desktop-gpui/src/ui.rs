@@ -69,43 +69,114 @@ pub const SUBTITLE: TextStyle = TextStyle {
     weight: FontWeight(350.0),
 };
 
+/// Corner radii from the MILocalConnect-UI design reference.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RadiusTokens {
+    /// Buttons, inputs and other compact controls (8px).
+    pub control: f32,
+    /// Content panels and the radar (12px).
+    pub panel: f32,
+    /// Content cards (14px).
+    pub card: f32,
+    /// Window, dialog and flyout shells (16px).
+    pub window: f32,
+}
+
+/// Spacing scale on a 4px grid, from the design reference.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpacingTokens {
+    /// Tight inner gap (4px).
+    pub xs: f32,
+    /// Small gap or padding (8px).
+    pub sm: f32,
+    /// Medium gap or padding (12px).
+    pub md: f32,
+    /// Standard gap or padding (16px).
+    pub lg: f32,
+    /// Section gap or padding (24px).
+    pub xl: f32,
+    /// Page-scale gap or padding (32px).
+    pub xxl: f32,
+}
+
+/// Non-colour design tokens shared by the light and dark appearances.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DesignTokens {
+    /// Corner radii.
+    pub radius: RadiusTokens,
+    /// Spacing scale.
+    pub spacing: SpacingTokens,
+    /// UI font family; GPUI falls back to the system stack when it is absent.
+    pub font_family: &'static str,
+}
+
+/// The UI family from the design reference. Windows 10 lacks it and falls
+/// back to the GPUI system stack, so this is safe on both supported systems.
+pub const UI_FONT_FAMILY: &str = "Segoe UI Variable";
+
+/// Geometry and type for the light theme.
+pub const LIGHT_DESIGN: DesignTokens = DesignTokens {
+    radius: RadiusTokens {
+        control: 8.0,
+        panel: 12.0,
+        card: 14.0,
+        window: 16.0,
+    },
+    spacing: SpacingTokens {
+        xs: 4.0,
+        sm: 8.0,
+        md: 12.0,
+        lg: 16.0,
+        xl: 24.0,
+        xxl: 32.0,
+    },
+    font_family: UI_FONT_FAMILY,
+};
+
+/// Geometry and type for the dark theme. The reference keeps these values
+/// identical to light; they stay per-theme so dark can diverge later.
+pub const DARK_DESIGN: DesignTokens = LIGHT_DESIGN;
+
 /// An empty text run styled with one rung of the type ramp.
 fn text(style: TextStyle) -> gpui::Div {
     div()
+        .font_family(UI_FONT_FAMILY)
         .text_size(px(style.size))
         .line_height(px(style.line))
         .font_weight(style.weight)
 }
 
-/// One colour scheme for every surface the panel paints.
+/// One appearance's tokens: design surfaces and colours plus the legacy
+/// WinUI control fills that have not migrated yet.
 ///
-/// Every value is a WinUI 3 theme resource, transcribed from
-/// `Common_themeresources_any.xaml` (`Light` and `Default` = Dark
-/// dictionaries) so the shell uses the same colours the real Win11 controls
-/// do. Colours are stored as `0xAARRGGBB` and rendered through `argb`,
-/// because most of them are semi-transparent overlays on the window
-/// background.
+/// The design colours come from the light/dark variables in the
+/// MILocalConnect-UI reference (`style.css`). Control fills that are still
+/// marked with WinUI names keep their `Common_themeresources_any.xaml`
+/// values until those components migrate. Colours are stored as
+/// `0xAARRGGBB` and rendered through `argb`, because several are
+/// semi-transparent overlays on the window background.
 ///
-/// The accent is Windows 11's default blue ramp; Fluent fills with Dark1 in
-/// the light theme and Light2 in the dark one, with hover and pressed as the
-/// same colour at 0.9 and 0.8 opacity (`AccentFillColorSecondary` /
-/// `Tertiary` are defined exactly that way).
+/// The accent is the design blue (`#086bdc` light / `#79b8ff` dark); hover
+/// and pressed fills are the same colour at 0.9 and 0.8 opacity.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
-    /// `SolidBackgroundFillColorBase` — the window background.
+    /// Design window background.
     pub bg: u32,
-    /// `SolidBackgroundFillColorSecondary` — a slightly recessed band.
+    /// Slightly recessed band derived from the design background.
     pub bg_secondary: u32,
-    /// `SolidBackgroundFillColorTertiary` — the most raised solid background.
+    /// Design soft tint — hovered and selected surfaces.
     pub bg_tertiary: u32,
-    /// `LayerFillColorDefault` — a card or flyout surface over the background.
+    /// Solid card or flyout surface.
     pub layer: u32,
-    /// `LayerFillColorAlt` — the alternate (nearly transparent) layer.
+    /// Translucent alternate layer.
     pub layer_alt: u32,
-    /// `CardStrokeColorDefault` — a card's outline.
+    /// Design hairline for a card's outline.
     pub card_stroke: u32,
-    /// `DividerStrokeColorDefault` — hairline separators.
+    /// Design hairline for separators.
     pub divider: u32,
     /// `ControlFillColorDefault` — a control at rest.
     pub control: u32,
@@ -131,27 +202,27 @@ pub struct Palette {
     pub subtle_hover: u32,
     /// `SubtleFillColorTertiary` — an icon button being pressed.
     pub subtle_pressed: u32,
-    /// `TextFillColorPrimary`.
+    /// Primary design ink.
     pub text: u32,
-    /// `TextFillColorSecondary` — captions and secondary text.
+    /// Design muted ink — captions and secondary text.
     pub text_secondary: u32,
-    /// `TextFillColorTertiary` — placeholders and the most de-emphasised text.
+    /// De-emphasised ink — placeholders.
     pub text_tertiary: u32,
-    /// `TextFillColorDisabled`.
+    /// Disabled ink.
     pub text_disabled: u32,
-    /// `AccentFillColorDefault` — the accent fill at rest.
+    /// Design accent at rest.
     pub accent: u32,
-    /// `AccentFillColorSecondary` / `Hover` — accent at 0.9 opacity.
+    /// The accent fill at 0.9 opacity.
     pub accent_hover: u32,
-    /// `AccentFillColorTertiary` / `Pressed` — accent at 0.8 opacity.
+    /// The accent fill at 0.8 opacity.
     pub accent_pressed: u32,
-    /// `AccentTextFillColorPrimary` — accent *text* such as a hyperlink.
+    /// Design accent for text such as a hyperlink or selected label.
     pub accent_text: u32,
-    /// `AccentTextFillColorSecondary` — accent text under the pointer.
+    /// Accent text under the pointer.
     pub accent_text_hover: u32,
-    /// `AccentTextFillColorTertiary` — accent text being pressed.
+    /// Accent text being pressed.
     pub accent_text_pressed: u32,
-    /// `TextOnAccentFillColorPrimary` — text on an accent fill.
+    /// Text or glyph on an accent fill.
     pub on_accent: u32,
     /// `SystemFillColorSuccess`.
     pub success: u32,
@@ -159,7 +230,7 @@ pub struct Palette {
     pub critical: u32,
     /// `SystemFillColorCaution`.
     pub caution: u32,
-    /// `SystemFillColorAttention` — the accent in its status role.
+    /// The accent in its status role.
     pub attention: u32,
     /// `SystemFillColorSuccessBackground` — tint behind a success badge / InfoBar.
     pub success_bg: u32,
@@ -173,45 +244,73 @@ pub struct Palette {
     pub focus_outer: u32,
     /// `FocusStrokeColorInner` — the inner ring of a focused control.
     pub focus_inner: u32,
-    /// Whether this is the dark theme (used for the design-token surfaces).
+    /// Whether the window background is dark.
     pub dark: bool,
+    /// Whether colours were resolved from a high-contrast system theme.
+    pub high_contrast: bool,
+    /// Corner radii, spacing and font family for this appearance.
+    pub design: DesignTokens,
 }
 
 impl Palette {
-    /// Main content sheet fill (#ffffff light / #292929 dark).
+    /// Main content sheet fill (`#ffffffd9` light / `#202e40ed` dark).
     #[must_use]
     pub const fn surface(&self) -> u32 {
-        if self.dark { 0xFF29_2929 } else { 0xFFFF_FFFF }
+        if self.high_contrast {
+            self.layer_alt
+        } else if self.dark {
+            0xED20_2E40
+        } else {
+            0xD9FF_FFFF
+        }
     }
 
-    /// Card fill on the content sheet (#f3f3f3 light / #323232 dark).
+    /// Card fill on the content sheet (`#ffffff` light / `#243246` dark).
     #[must_use]
     pub const fn card_fill(&self) -> u32 {
-        if self.dark { 0xFF32_3232 } else { 0xFFF3_F3F3 }
+        if self.high_contrast {
+            self.layer
+        } else if self.dark {
+            0xFF24_3246
+        } else {
+            0xFFFF_FFFF
+        }
     }
 
-    /// Hairline stroke used by the design (#e1e1e1 light / #404040 dark).
+    /// Hairline stroke used by the design (`#dbe4ee` light / `#394b61` dark).
     #[must_use]
     pub const fn design_stroke(&self) -> u32 {
-        if self.dark { 0xFF40_4040 } else { 0xFFE1_E1E1 }
+        if self.high_contrast {
+            self.card_stroke
+        } else if self.dark {
+            0xFF39_4B61
+        } else {
+            0xFFDB_E4EE
+        }
     }
 
-    /// Muted text colour (#616161 light / #b5b5b5 dark).
+    /// Muted text colour (`#65758a` light / `#aabbd0` dark).
     #[must_use]
     pub const fn muted(&self) -> u32 {
-        if self.dark { 0xFFB5_B5B5 } else { 0xFF61_6161 }
+        if self.high_contrast {
+            self.text_secondary
+        } else if self.dark {
+            0xFFAA_BBD0
+        } else {
+            0xFF65_758A
+        }
     }
 }
 
-/// Windows 11 Fluent dark theme (`Default` dictionary).
+/// Dark design tokens with the remaining WinUI control fills.
 const DARK: Palette = Palette {
-    bg: 0xFF202020,
-    bg_secondary: 0xFF1C1C1C,
-    bg_tertiary: 0xFF282828,
-    layer: 0x4C3A3A3A,
-    layer_alt: 0x0DFFFFFF,
-    card_stroke: 0x19000000,
-    divider: 0x15FFFFFF,
+    bg: 0xFF17_2333,
+    bg_secondary: 0xFF11_1B29,
+    bg_tertiary: 0xFF26_3F60,
+    layer: 0xFF24_3246,
+    layer_alt: 0xED20_2E40,
+    card_stroke: 0xFF39_4B61,
+    divider: 0xFF39_4B61,
     control: 0x0FFFFFFF,
     control_hover: 0x15FFFFFF,
     control_pressed: 0x08FFFFFF,
@@ -224,21 +323,21 @@ const DARK: Palette = Palette {
     control_strong_fill: 0x8BFFFFFF,
     subtle_hover: 0x0FFFFFFF,
     subtle_pressed: 0x0AFFFFFF,
-    text: 0xFFFFFFFF,
-    text_secondary: 0xC5FFFFFF,
-    text_tertiary: 0x87FFFFFF,
-    text_disabled: 0x5DFFFFFF,
-    accent: 0xFF60CDFF,
-    accent_hover: 0xE660CDFF,
-    accent_pressed: 0xCC60CDFF,
-    accent_text: 0xFF80DDFF,
-    accent_text_hover: 0xFF60CDFF,
-    accent_text_pressed: 0xFF60CDFF,
-    on_accent: 0xFF000000,
+    text: 0xFFED_F4FF,
+    text_secondary: 0xFFAA_BBD0,
+    text_tertiary: 0xFF85_98B2,
+    text_disabled: 0xFF6C_7F96,
+    accent: 0xFF79_B8FF,
+    accent_hover: 0xE679_B8FF,
+    accent_pressed: 0xCC79_B8FF,
+    accent_text: 0xFF79_B8FF,
+    accent_text_hover: 0xFF9B_C9FF,
+    accent_text_pressed: 0xFFB7_D9FF,
+    on_accent: 0xFF18_263A,
     success: 0xFF6CCB5F,
     critical: 0xFFFF99A4,
     caution: 0xFFFCE100,
-    attention: 0xFF60CDFF,
+    attention: 0xFF79_B8FF,
     success_bg: 0xFF393D1B,
     critical_bg: 0xFF442726,
     caution_bg: 0xFF433519,
@@ -246,17 +345,19 @@ const DARK: Palette = Palette {
     focus_outer: 0xFFFFFFFF,
     focus_inner: 0xB3000000,
     dark: true,
+    high_contrast: false,
+    design: DARK_DESIGN,
 };
 
-/// Windows 11 Fluent light theme (`Light` dictionary).
+/// Light design tokens with the remaining WinUI control fills.
 const LIGHT: Palette = Palette {
-    bg: 0xFFF3F3F3,
-    bg_secondary: 0xFFEEEEEE,
-    bg_tertiary: 0xFFF9F9F9,
-    layer: 0x80FFFFFF,
-    layer_alt: 0xFFFFFFFF,
-    card_stroke: 0x0F000000,
-    divider: 0x0F000000,
+    bg: 0xFFED_F3FA,
+    bg_secondary: 0xFFE5_EDF7,
+    bg_tertiary: 0xFFE4_EFFF,
+    layer: 0xFFFF_FFFF,
+    layer_alt: 0xD9FF_FFFF,
+    card_stroke: 0xFFDB_E4EE,
+    divider: 0xFFDB_E4EE,
     control: 0xB3FFFFFF,
     control_hover: 0x80F9F9F9,
     control_pressed: 0x4DF9F9F9,
@@ -269,21 +370,21 @@ const LIGHT: Palette = Palette {
     control_strong_fill: 0x72000000,
     subtle_hover: 0x09000000,
     subtle_pressed: 0x06000000,
-    text: 0xE4000000,
-    text_secondary: 0x9E000000,
-    text_tertiary: 0x72000000,
-    text_disabled: 0x5C000000,
-    accent: 0xFF005FB8,
-    accent_hover: 0xE6005FB8,
-    accent_pressed: 0xCC005FB8,
-    accent_text: 0xFF003E92,
-    accent_text_hover: 0xFF001A68,
-    accent_text_pressed: 0xFF005FB8,
-    on_accent: 0xFFFFFFFF,
+    text: 0xFF18_263A,
+    text_secondary: 0xFF65_758A,
+    text_tertiary: 0xFF7C_8BA0,
+    text_disabled: 0xFF98_A6B8,
+    accent: 0xFF08_6BDC,
+    accent_hover: 0xE608_6BDC,
+    accent_pressed: 0xCC08_6BDC,
+    accent_text: 0xFF08_6BDC,
+    accent_text_hover: 0xFF07_57B5,
+    accent_text_pressed: 0xFF06_4A99,
+    on_accent: 0xFFFF_FFFF,
     success: 0xFF0F7B0F,
     critical: 0xFFC42B1C,
     caution: 0xFF9D5D00,
-    attention: 0xFF0078D4,
+    attention: 0xFF08_6BDC,
     success_bg: 0xFFDFF6DD,
     critical_bg: 0xFFFDE7E9,
     caution_bg: 0xFFFFF4CE,
@@ -291,6 +392,8 @@ const LIGHT: Palette = Palette {
     focus_outer: 0xE4000000,
     focus_inner: 0xB3FFFFFF,
     dark: false,
+    high_contrast: false,
+    design: LIGHT_DESIGN,
 };
 
 /// Picks the palette for the current window appearance.
@@ -302,29 +405,32 @@ pub fn palette(appearance: WindowAppearance) -> &'static Palette {
     }
 }
 
-/// Titlebar height in DIPs (standard Win11 caption strip).
-pub const TITLEBAR_H: f32 = 32.0;
-/// Caption button width in DIPs.
-pub const CAPTION_W: f32 = 46.0;
+/// Resolves system colours only when high contrast is active.
+#[must_use]
+pub fn palette_for_window(appearance: WindowAppearance) -> Palette {
+    let palette = *palette(appearance);
+    if crate::appearance::high_contrast() {
+        crate::appearance::contrast_palette(palette)
+    } else {
+        palette
+    }
+}
+
 /// Panel design width in DIPs (used for titlebar hit tests).
 pub const PANEL_W: f32 = 1120.0;
 /// Panel design height in DIPs.
 pub const PANEL_H: f32 = 720.0;
-/// Height of the bottom status bar.
-pub const STATUS_BAR_H: f32 = 36.0;
 /// Horizontal padding of the page content, matching Win11 Settings (14px).
 pub const PAGE_PAD: f32 = 14.0;
 
 /// One nearby device shown in the radar and its list alternative.
 pub struct RadarNode<'a> {
+    /// Icon from the protocol type, independent of the display name.
+    pub device: DeviceIcon,
     /// Stable selection key (protocol-prefixed).
     pub id: &'a str,
     /// Display name.
     pub name: &'a str,
-    /// Protocol caption such as `小米互传` or `LocalSend · HTTPS`.
-    pub protocol: &'a str,
-    /// Secondary caption shown in the list.
-    pub caption: &'a str,
     /// Whether this device is the current selection.
     pub selected: bool,
     /// Whether the device has not been seen recently.
@@ -356,73 +462,6 @@ pub fn page_heading(title: &str, subtitle: &str, p: &Palette) -> gpui::AnyElemen
         .into_any_element()
 }
 
-/// A clickable 92px design card: title, muted subtitle and a trailing chevron.
-pub fn lite_card(
-    id: &str,
-    title: &str,
-    subtitle: &str,
-    p: &Palette,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> gpui::AnyElement {
-    let hover_bg = p.bg_tertiary;
-    div()
-        .id(SharedString::from(id.to_owned()))
-        .debug_selector({
-            let id = id.to_owned();
-            move || id.clone()
-        })
-        .w_full()
-        .min_h(px(92.0))
-        .px(px(20.0))
-        .py(px(16.0))
-        .rounded(px(8.0))
-        .bg(argb(p.card_fill()))
-        .border_1()
-        .border_color(argb(p.design_stroke()))
-        .cursor_pointer()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .hover(move |style| style.bg(argb(hover_bg)))
-        .on_click(on_click)
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .text_size(px(17.0))
-                        .line_height(px(24.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(argb(p.text))
-                        .text_ellipsis()
-                        .child(title.to_owned()),
-                )
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .line_height(px(18.0))
-                        .text_color(argb(p.muted()))
-                        .text_ellipsis()
-                        .child(subtitle.to_owned()),
-                ),
-        )
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_size(px(22.0))
-                .line_height(px(24.0))
-                .text_color(argb(p.muted()))
-                .child("›"),
-        )
-        .into_any_element()
-}
-
 /// A thin accent progress bar; `fraction` is clamped to `0..=1`.
 pub fn progress_bar(fraction: f32, p: &Palette) -> gpui::AnyElement {
     let fraction = fraction.clamp(0.0, 1.0);
@@ -439,316 +478,6 @@ pub fn progress_bar(fraction: f32, p: &Palette) -> gpui::AnyElement {
                 .w(gpui::relative(fraction))
                 .rounded(px(3.0))
                 .bg(argb(p.accent)),
-        )
-        .into_any_element()
-}
-
-/// The device radar: static concentric rings, the local device at the centre
-/// and nearby devices at stable orbit slots, plus a list alternative.
-///
-/// `on_select` receives the id of a clicked orbit node or list row.
-pub fn radar_panel(
-    nodes: &[RadarNode<'_>],
-    local_name: &str,
-    p: &Palette,
-    on_select: impl Fn(SharedString, &mut Window, &mut App) + 'static,
-) -> gpui::AnyElement {
-    const AREA_W: f32 = 430.0;
-    const AREA_H: f32 = 440.0;
-    const CENTER_X: f32 = 215.0;
-    const CENTER_Y: f32 = 205.0;
-    const ORBIT: f32 = 130.0;
-    const NODE: f32 = 54.0;
-    const LABEL_W: f32 = 120.0;
-    type SelectHandler = std::rc::Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
-    let handler: SelectHandler = std::rc::Rc::new(on_select);
-
-    let ring = |diameter: f32| {
-        div()
-            .absolute()
-            .left(px((AREA_W - diameter) / 2.0))
-            .top(px((AREA_H - diameter) / 2.0))
-            .w(px(diameter))
-            .h(px(diameter))
-            .rounded_full()
-            .border_1()
-            .border_color(argb(p.design_stroke()))
-    };
-    let mut canvas: Vec<gpui::AnyElement> = vec![
-        ring(130.0).into_any_element(),
-        ring(250.0).into_any_element(),
-        ring(370.0).into_any_element(),
-    ];
-
-    let shown: Vec<(usize, &RadarNode<'_>)> = nodes.iter().enumerate().take(5).collect();
-    let count = shown.len().max(1);
-    for (slot, (index, node)) in shown.iter().enumerate() {
-        #[allow(clippy::cast_precision_loss)]
-        let angle =
-            -std::f32::consts::FRAC_PI_2 + slot as f32 * std::f32::consts::TAU / count as f32;
-        let left = CENTER_X + ORBIT * angle.cos() - LABEL_W / 2.0;
-        let top = CENTER_Y + ORBIT * angle.sin() - NODE / 2.0;
-        let id = node.id.to_owned();
-        let handler = std::rc::Rc::clone(&handler);
-        let border = if node.offline {
-            p.text_tertiary
-        } else if node.selected {
-            p.accent
-        } else {
-            p.accent_text
-        };
-        canvas.push(
-            div()
-                .id(SharedString::from(format!("radar-node-{index}")))
-                .debug_selector(move || format!("radar-node-{index}"))
-                .absolute()
-                .left(px(left))
-                .top(px(top))
-                .w(px(LABEL_W))
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(3.0))
-                .cursor_pointer()
-                .on_click(move |_, window, cx| {
-                    handler(SharedString::from(id.clone()), window, cx);
-                })
-                .child(
-                    div()
-                        .w(px(NODE))
-                        .h(px(NODE))
-                        .rounded_full()
-                        .border_2()
-                        .border_color(argb(border))
-                        .bg(argb(p.card_fill()))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_color(argb(p.accent))
-                        .text_size(px(22.0))
-                        .child("▣"),
-                )
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .line_height(px(18.0))
-                        .text_color(argb(p.text))
-                        .text_ellipsis()
-                        .child(node.name.to_owned()),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .line_height(px(15.0))
-                        .text_color(argb(p.muted()))
-                        .child(format!(
-                            "{}{}",
-                            node.protocol,
-                            if node.offline { " · 离线" } else { "" }
-                        )),
-                )
-                .into_any_element(),
-        );
-    }
-
-    canvas.push(
-        div()
-            .debug_selector(|| "radar-local".into())
-            .absolute()
-            .left(px(CENTER_X - LABEL_W / 2.0))
-            .top(px(CENTER_Y - 28.0))
-            .w(px(LABEL_W))
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(2.0))
-            .child(
-                div()
-                    .w(px(56.0))
-                    .h(px(56.0))
-                    .rounded_full()
-                    .border_2()
-                    .border_color(argb(p.accent))
-                    .bg(argb(p.card_fill()))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(argb(p.accent))
-                    .text_size(px(22.0))
-                    .child("▣"),
-            )
-            .child(
-                div()
-                    .text_size(px(13.0))
-                    .line_height(px(18.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(argb(p.text))
-                    .child("本机"),
-            )
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .line_height(px(15.0))
-                    .text_color(argb(p.muted()))
-                    .child(local_name.to_owned()),
-            )
-            .into_any_element(),
-    );
-
-    let empty = nodes.is_empty();
-    let mut list_rows: Vec<gpui::AnyElement> = nodes
-        .iter()
-        .take(6)
-        .enumerate()
-        .map(|(index, node)| {
-            let id = node.id.to_owned();
-            let handler = std::rc::Rc::clone(&handler);
-            let stripe = if node.selected { p.accent } else { 0x0000_0000 };
-            div()
-                .id(SharedString::from(format!("radar-row-{index}")))
-                .debug_selector(move || format!("radar-row-{index}"))
-                .relative()
-                .w_full()
-                .flex()
-                .flex_row()
-                .gap(px(8.0))
-                .px(px(10.0))
-                .py(px(8.0))
-                .rounded(px(6.0))
-                .bg(argb(if node.selected { p.bg } else { 0x0000_0000 }))
-                .cursor_pointer()
-                .on_click(move |_, window, cx| {
-                    handler(SharedString::from(id.clone()), window, cx);
-                })
-                .child(
-                    div()
-                        .w(px(3.0))
-                        .h_full()
-                        .flex_shrink_0()
-                        .rounded(px(2.0))
-                        .bg(argb(stripe)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .text_size(px(15.0))
-                                        .line_height(px(20.0))
-                                        .text_color(argb(p.text))
-                                        .text_ellipsis()
-                                        .child(node.name.to_owned()),
-                                )
-                                .children(node.offline.then(|| {
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_size(px(11.0))
-                                        .line_height(px(15.0))
-                                        .text_color(argb(p.muted()))
-                                        .child("离线")
-                                })),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .line_height(px(16.0))
-                                .text_color(argb(p.muted()))
-                                .text_ellipsis()
-                                .child(node.protocol.to_owned()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .line_height(px(16.0))
-                                .text_color(argb(p.text_tertiary))
-                                .text_ellipsis()
-                                .child(node.caption.to_owned()),
-                        ),
-                )
-                .into_any_element()
-        })
-        .collect();
-    if empty {
-        list_rows.push(
-            div()
-                .debug_selector(|| "radar-empty".into())
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .px(px(4.0))
-                .py(px(12.0))
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .line_height(px(18.0))
-                        .text_color(argb(p.text))
-                        .child("附近还没有发现设备"),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .line_height(px(16.0))
-                        .text_color(argb(p.muted()))
-                        .child("点击「刷新」广播查找，或手动输入地址探测"),
-                )
-                .into_any_element(),
-        );
-    }
-
-    div()
-        .debug_selector(|| "radar-panel".into())
-        .w_full()
-        .flex()
-        .flex_row()
-        .gap(px(16.0))
-        .p(px(20.0))
-        .rounded(px(8.0))
-        .bg(argb(p.card_fill()))
-        .border_1()
-        .border_color(argb(p.design_stroke()))
-        .child(
-            div()
-                .relative()
-                .flex_shrink_0()
-                .w(px(AREA_W))
-                .h(px(AREA_H))
-                .children(canvas),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.0))
-                .h(px(AREA_H))
-                .p(px(12.0))
-                .rounded(px(8.0))
-                .bg(argb(p.bg))
-                .border_1()
-                .border_color(argb(p.design_stroke()))
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .pb(px(6.0))
-                        .text_size(px(16.0))
-                        .line_height(px(22.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(argb(p.text))
-                        .child(format!("附近设备 · {}", nodes.len())),
-                )
-                .children(list_rows),
         )
         .into_any_element()
 }
@@ -797,68 +526,13 @@ pub fn brand_logo(key: &'static str, size: f32) -> gpui::AnyElement {
 /// refinements do not cascade colour into child text runs, so the white
 /// glyph on the red hover background has to come from render state.
 pub fn titlebar(
-    status: &str,
-    running: bool,
     p: &Palette,
     close_hovered: bool,
     on_close_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
     on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::AnyElement {
-    let dot = if running { p.success } else { p.text_secondary };
-    let glyph = if close_hovered {
-        p.text
-    } else {
-        p.text_secondary
-    };
-    div()
-        .h(px(TITLEBAR_H))
-        .flex()
-        .flex_row()
-        .child(
-            div()
-                .window_control_area(gpui::WindowControlArea::Drag)
-                .flex_1()
-                .h_full()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.))
-                .pl(px(12.))
-                .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(argb(dot)))
-                .child(
-                    div()
-                        .text_size(px(CAPTION.size))
-                        .line_height(px(CAPTION.line))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("MILocalConnect"),
-                )
-                .child(
-                    text(CAPTION)
-                        .text_color(argb(p.text_secondary))
-                        .child(status.to_owned()),
-                ),
-        )
-        .child(
-            // Win11 caption close: no backdrop while idle, the glyph alone
-            // brightens under the pointer.
-            div()
-                .id("caption-close")
-                .debug_selector(|| "caption-close".into())
-                .window_control_area(gpui::WindowControlArea::Close)
-                .w(px(CAPTION_W))
-                .h_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .on_hover(on_close_hover)
-                // Fallback for the OS path: if the caption hit-test delivers
-                // the press as a client click, this still dismisses the panel
-                // (both paths end in `request_close`, which is guarded).
-                .on_click(on_close)
-                .child(icon(Icon::Dismiss, 12.0, glyph, false)),
-        )
-        .into_any_element()
+    let _ = (p, close_hovered, on_close_hover, on_close);
+    div().h(px(0.)).into_any_element()
 }
 
 /// Colour of a log line's level tag.
@@ -1209,6 +883,7 @@ impl ButtonVariant {
         match self {
             Self::Accent => p.accent_hover,
             Self::Standard => p.control_hover,
+            Self::Critical if p.high_contrast => p.critical,
             Self::Critical => (p.critical & 0x00FF_FFFF) | (0xE6_u32 << 24),
         }
     }
@@ -1218,15 +893,15 @@ impl ButtonVariant {
         match self {
             Self::Accent => p.accent_pressed,
             Self::Standard => p.control_pressed,
+            Self::Critical if p.high_contrast => p.critical,
             Self::Critical => (p.critical & 0x00FF_FFFF) | (0xCC_u32 << 24),
         }
     }
 }
 
-/// Win11 `Button` metrics from `Button_themeresources.xaml`: 32px tall,
-/// 11px horizontal padding, 4px corner radius, 14px text on a 20px line.
+/// Compact button height from the design token set.
 const BTN_H: f32 = 32.0;
-const BTN_RADIUS: f32 = 4.0;
+const BTN_RADIUS: f32 = 8.0;
 
 /// A Win11 button sized to its label, so an action beside a text field or
 /// in a section header never eats half the row.
@@ -1248,7 +923,7 @@ pub fn button(
             move || id.to_string()
         })
         .h(px(BTN_H))
-        .px(px(11.))
+        .px(px(12.))
         .min_w(px(48.))
         .rounded(px(BTN_RADIUS))
         .bg(argb(bg))
@@ -1294,12 +969,14 @@ pub fn text_row(title: &str, subtitle: &str, p: &Palette) -> gpui::AnyElement {
 pub const NAV_ITEM_H: f32 = 40.0;
 
 /// Width of the tab track: the panel minus the page padding on both sides.
+#[cfg(test)]
 #[must_use]
 pub const fn nav_track_width() -> f32 {
     208.0
 }
 
 /// Width of one navigation item.
+#[cfg(test)]
 #[must_use]
 pub const fn nav_item_width() -> f32 {
     nav_track_width()
@@ -1310,10 +987,11 @@ pub const fn nav_item_width() -> f32 {
 /// `previous` is the tab selected on the previous render; the indicator
 /// slides from there to `selected`. Pass `selected` on first paint so the
 /// bar does not slide in from nowhere.
-pub fn segmented(
+pub fn sidebar_navigation(
     selected: u8,
-    previous: u8,
+    _previous: u8,
     p: &Palette,
+    collapsed: bool,
     on_select: impl Fn(u8, &mut Window, &mut App) + 'static,
 ) -> gpui::AnyElement {
     const LABELS: [&str; 8] = [
@@ -1326,8 +1004,17 @@ pub fn segmented(
         "手机相机",
         "设置",
     ];
+    const ICON_PATHS: [&str; 8] = [
+        "icons/lab-home.svg",
+        "icons/lab-radar.svg",
+        "icons/lab-send.svg",
+        "icons/lab-clip.svg",
+        "icons/lab-bell.svg",
+        "icons/lab-desktop.svg",
+        "icons/lab-camera.svg",
+        "icons/lab-settings.svg",
+    ];
     let on_select = std::rc::Rc::new(on_select);
-
     let items: Vec<_> = LABELS
         .iter()
         .enumerate()
@@ -1335,70 +1022,101 @@ pub fn segmented(
             let Ok(index) = u8::try_from(index) else {
                 return div().into_any_element();
             };
+            let active = index == selected;
             let on_select = std::rc::Rc::clone(&on_select);
-            div()
+            let foreground = if active {
+                p.accent_text
+            } else {
+                p.text_secondary
+            };
+            let text_colour = if active { p.accent_text } else { p.text };
+            let row = div()
                 .id(SharedString::from(format!("seg-{index}")))
                 .debug_selector(move || format!("seg-{index}"))
-                .w(px(nav_item_width()))
+                .tab_stop(true)
+                .w_full()
                 .h(px(NAV_ITEM_H))
                 .flex()
                 .items_center()
-                .justify_center()
+                .justify_start()
+                .gap(px(12.))
+                .px(px(12.))
                 .rounded(px(BTN_RADIUS))
+                .bg(argb(if active {
+                    p.subtle_pressed
+                } else {
+                    0x0000_0000
+                }))
                 .cursor_pointer()
                 .hover(move |style| style.bg(argb(p.subtle_hover)))
                 .active(move |style| style.bg(argb(p.subtle_pressed)))
                 .on_click(move |_, window, cx| on_select(index, window, cx))
                 .child(
+                    gpui::svg()
+                        .path(ICON_PATHS[index as usize])
+                        .w(px(18.))
+                        .h(px(18.))
+                        .flex_shrink_0()
+                        .text_color(argb(foreground)),
+                )
+                .children((!collapsed).then(|| {
                     div()
                         .text_size(px(BODY.size))
                         .line_height(px(BODY.line))
-                        .font_weight(if index == selected {
+                        .font_weight(if active {
                             FontWeight::SEMIBOLD
                         } else {
                             FontWeight::NORMAL
                         })
-                        .child((*label).to_owned()),
-                )
-                .into_any_element()
+                        .text_color(argb(text_colour))
+                        .child((*label).to_owned())
+                        .into_any_element()
+                }))
+                .into_any_element();
+            let selected_item = active;
+            let indicator_color = p.accent;
+            if selected_item {
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(NAV_ITEM_H))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .child(row)
+                    .child(
+                        div()
+                            .debug_selector(|| "seg-indicator".into())
+                            .absolute()
+                            .left(px(0.0))
+                            .top(px(6.0))
+                            .w(px(3.0))
+                            .h(px(28.0))
+                            .rounded(px(2.0))
+                            .bg(argb(indicator_color)),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(NAV_ITEM_H))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .child(row)
+                    .into_any_element()
+            }
         })
         .collect();
 
-    let _ = previous;
-
     div()
         .relative()
-        .w(px(nav_track_width()))
+        .w_full()
         .flex()
         .flex_col()
         .gap(px(4.0))
-        .children(items.into_iter().enumerate().map(|(index, item)| {
-            let selected_item = index == usize::from(selected);
-            let indicator_color = p.accent;
-            let row = div()
-                .relative()
-                .w_full()
-                .h(px(NAV_ITEM_H))
-                .flex()
-                .flex_row()
-                .items_center()
-                .child(item);
-            if selected_item {
-                row.child(
-                    div()
-                        .debug_selector(|| "seg-indicator".into())
-                        .absolute()
-                        .left(px(0.0))
-                        .top(px(6.0))
-                        .w(px(3.0))
-                        .h(px(28.0))
-                        .rounded(px(2.0))
-                        .bg(argb(indicator_color)),
-                )
-            } else {
-                row
-            }
-        }))
+        .children(items)
         .into_any_element()
 }
 
@@ -1688,6 +1406,8 @@ pub fn info_badge(text_str: &str, bg: u32, fg: u32) -> gpui::AnyElement {
 
 /// What a device card needs to know about its peer.
 pub struct PeerCardInfo<'a> {
+    /// Advertised form factor for the title glyph.
+    pub device: DeviceIcon,
     /// Short device id.
     pub did: &'a str,
     /// Advertised model or name.
@@ -1717,7 +1437,7 @@ pub struct PeerCardInfo<'a> {
 
 /// Win11 `Card` metrics (`Card.xaml`): the 4px `ControlCornerRadius` and the
 /// `CardStrokeColorDefault` hairline over `LayerFillColorDefault`.
-pub const CARD_RADIUS: f32 = 4.0;
+pub const CARD_RADIUS: f32 = 14.0;
 
 /// One nearby-device card, clickable to send the picked files to it.
 ///
@@ -1732,6 +1452,7 @@ pub fn peer_card(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::AnyElement {
     let PeerCardInfo {
+        device,
         did,
         name,
         addr,
@@ -1766,7 +1487,7 @@ pub fn peer_card(
         .flex_row()
         .items_center()
         .gap(px(12.))
-        .child(icon(Icon::Phone, 20.0, p.text, false))
+        .child(device.draw(20., p.text))
         .child(
             div()
                 .flex_1()
@@ -2517,17 +2238,34 @@ pub fn transfer_row(
         .into_any_element()
 }
 
+/// Data displayed in a clipboard log row.
+pub struct ClipboardLogRow<'a> {
+    pub inbound: bool,
+    pub summary: &'a str,
+    pub detail: &'a str,
+    pub row_key: &'a str,
+    pub metadata: &'a str,
+    pub copyable: bool,
+}
+
 /// One row of the clipboard sync log: a tinted direction badge, the sync
 /// summary in `BodyStrong`, and up to three lines of the synced text in
 /// `Caption` — the same summary + content preview the macOS page shows.
 /// `row_key` must be unique per row: it becomes the row's test selector suffix.
 pub fn clipboard_log_row(
-    inbound: bool,
-    summary: &str,
-    detail: &str,
-    row_key: &str,
+    row: ClipboardLogRow<'_>,
     p: &Palette,
+    on_copy: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_detail: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::AnyElement {
+    let ClipboardLogRow {
+        inbound,
+        summary,
+        detail,
+        row_key,
+        metadata,
+        copyable,
+    } = row;
     let (circle_bg, glyph_fg, glyph) = if inbound {
         (p.success_bg, p.success, Icon::ArrowDownload)
     } else {
@@ -2570,9 +2308,53 @@ pub fn clipboard_log_row(
                 )
                 .child(
                     text(CAPTION)
-                        .line_clamp(3)
+                        .text_ellipsis()
                         .text_color(argb(p.text_secondary))
                         .child(detail.to_owned()),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap(px(2.))
+                .child(
+                    text(CAPTION)
+                        .text_color(argb(p.text_tertiary))
+                        .child(metadata.to_owned()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(2.))
+                        .children(copyable.then(|| {
+                            icon_button(
+                                format!("clip-copy-{row_key}").into(),
+                                Icon::DocumentText,
+                                16.,
+                                30.,
+                                p.text,
+                                p,
+                                on_copy,
+                            )
+                        }))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("clip-detail-{row_key}")))
+                                .debug_selector(move || format!("clip-detail-{row_key}"))
+                                .child(icon_button(
+                                    format!("clip-detail-button-{row_key}").into(),
+                                    Icon::History,
+                                    16.,
+                                    30.,
+                                    p.text,
+                                    p,
+                                    on_detail,
+                                )),
+                        ),
                 ),
         )
         .into_any_element()
@@ -2758,104 +2540,6 @@ pub fn info_bar(
         .into_any_element()
 }
 
-/// Bottom status bar as a WinUI compact footer / `CommandBar` strip: a 36px
-/// `SolidBackgroundFillColorSecondary` band separated by `DividerStrokeColorDefault`,
-/// holding 28px subtle items (14px icon + 12px `Caption` label, 4px radius)
-/// and a 1x14 `DividerStrokeColorDefault` vertical separator between version
-/// and the quit icon button.
-pub fn status_bar(
-    version: &str,
-    log_open: bool,
-    p: &Palette,
-    on_log: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    on_quit: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> gpui::AnyElement {
-    div()
-        .debug_selector(|| "status-bar".into())
-        .h(px(STATUS_BAR_H))
-        .flex_shrink_0()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(4.))
-        .px(px(8.))
-        .bg(argb(p.bg_secondary))
-        .border_t_1()
-        .border_color(argb(p.divider))
-        .child(status_bar_item(
-            SharedString::from("status-log"),
-            Icon::DocumentText,
-            "日志",
-            log_open,
-            p,
-            on_log,
-        ))
-        .child(div().flex_1())
-        .child(
-            div().px(px(8.)).child(
-                text(CAPTION)
-                    .text_color(argb(p.text_secondary))
-                    .child(format!("v{version}")),
-            ),
-        )
-        .child(
-            div()
-                .w(px(1.))
-                .h(px(14.))
-                .flex_shrink_0()
-                .bg(argb(p.divider)),
-        )
-        .child(icon_button(
-            SharedString::from("status-quit"),
-            Icon::Power,
-            14.0,
-            28.0,
-            p.text_secondary,
-            p,
-            on_quit,
-        ))
-        .into_any_element()
-}
-
-/// One interactive WinUI `StatusBarItem`.
-fn status_bar_item(
-    id: SharedString,
-    glyph: Icon,
-    caption: &str,
-    active: bool,
-    p: &Palette,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> gpui::AnyElement {
-    // An open drawer keeps its toggle tinted, like a selected tab.
-    let rest = if active {
-        p.subtle_pressed
-    } else {
-        0x0000_0000
-    };
-    let fg = if active { p.text } else { p.text_secondary };
-    div()
-        .id(id.clone())
-        .debug_selector({
-            let id = id.clone();
-            move || id.to_string()
-        })
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(6.))
-        .px(px(8.))
-        .h(px(28.))
-        .rounded(px(BTN_RADIUS))
-        .cursor_pointer()
-        .bg(argb(rest))
-        .hover(move |style| style.bg(argb(p.subtle_hover)))
-        .active(move |style| style.bg(argb(p.subtle_pressed)))
-        .on_click(on_click)
-        .child(icon(glyph, 14.0, fg, active))
-        .child(text(CAPTION).text_color(argb(fg)).child(caption.to_owned()))
-        .into_any_element()
-}
-
 /// The set of Fluent System Icons the shell uses.
 ///
 /// These are Microsoft's own icons (MIT), vendored under `assets/icons`. The
@@ -2866,6 +2550,7 @@ pub enum Icon {
     /// A tick, for checked boxes and success states.
     Checkmark,
     /// Power, for quitting.
+    #[cfg(test)]
     Power,
     /// A page, for the log drawer and staged files.
     DocumentText,
@@ -2897,7 +2582,9 @@ impl Icon {
         match (self, filled) {
             (Self::Checkmark, false) => "icons/checkmark-regular.svg",
             (Self::Checkmark, true) => "icons/checkmark-filled.svg",
+            #[cfg(test)]
             (Self::Power, false) => "icons/power-regular.svg",
+            #[cfg(test)]
             (Self::Power, true) => "icons/power-filled.svg",
             (Self::DocumentText, false) => "icons/document-text-regular.svg",
             (Self::DocumentText, true) => "icons/document-text-filled.svg",
@@ -2931,9 +2618,668 @@ pub fn icon(glyph: Icon, size: f32, colour: u32, filled: bool) -> gpui::AnyEleme
         .into_any_element()
 }
 
+/// Visual classification only. Never use this to decide peer capabilities.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Visual device kind for icon selection. It carries no capability semantics.
+pub enum DeviceIcon {
+    /// Handset.
+    Phone,
+    /// Tablet.
+    Tablet,
+    /// Desktop or an unspecified computer.
+    Desktop,
+    /// Explicitly advertised notebook.
+    Laptop,
+    /// Unknown type.
+    Generic,
+}
+
+impl DeviceIcon {
+    /// Lyra's unknown/unspecified type defaults to the handset glyph for the
+    /// radar; computers and tablets keep their explicit glyphs.
+    pub const fn xiaomi(kind: Option<u8>) -> Self {
+        match kind {
+            Some(2) => Self::Tablet,
+            Some(14 | 21) => Self::Desktop,
+            _ => Self::Phone,
+        }
+    }
+
+    /// Accept only explicit type metadata, not an alias or model string.
+    pub fn localsend(kind: &str) -> Self {
+        match kind.to_ascii_lowercase().as_str() {
+            "mobile" | "phone" => Self::Phone,
+            "tablet" => Self::Tablet,
+            "desktop" => Self::Desktop,
+            "laptop" => Self::Laptop,
+            _ => Self::Generic,
+        }
+    }
+
+    /// Shared by radar nodes, peer cards and floating surfaces.
+    pub fn draw(self, size: f32, colour: u32) -> gpui::AnyElement {
+        let path = match self {
+            Self::Phone => "icons/lab-phone.svg",
+            Self::Tablet => "icons/lab-tablet.svg",
+            Self::Desktop => "icons/lab-desktop.svg",
+            Self::Laptop => "icons/lab-laptop.svg",
+            Self::Generic => "icons/lab-device.svg",
+        };
+        gpui::svg()
+            .path(path)
+            .size(px(size))
+            .flex_shrink_0()
+            .text_color(argb(colour))
+            .into_any_element()
+    }
+}
+
+/// Design-lab components shared by the main pages, the tray flyout and the
+/// floating island. They follow `MILocalConnect-UI/style.css`: 14px cards on a
+/// solid fill, hairline borders, 8px controls, soft 42px device tiles, pill
+/// badges and a static concentric radar.
+pub mod lab {
+    use super::{
+        App, BODY, BTN_RADIUS, CAPTION, DeviceIcon, FontWeight, HoverFlag, Palette, RadarNode,
+        argb, fade_layer,
+    };
+    use gpui::{
+        AnyElement, ClickEvent, FontWeight as Weight, InteractiveElement, IntoElement,
+        ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
+        linear_color_stop, linear_gradient, px, relative,
+    };
+
+    /// Soft ambient shadow used by floating cards, nodes and the island.
+    pub(crate) fn soft_shadow(alpha: f32, blur: f32, y: f32) -> gpui::BoxShadow {
+        gpui::BoxShadow {
+            color: gpui::hsla(0., 0., 0., alpha),
+            offset: gpui::point(px(0.), px(y)),
+            blur_radius: px(blur),
+            spread_radius: px(0.),
+            inset: false,
+        }
+    }
+
+    /// SVG icon from the lab icon set (`icons/lab-*.svg`).
+    pub fn svg_icon(path: &'static str, size: f32, colour: u32) -> AnyElement {
+        gpui::svg()
+            .path(path)
+            .w(px(size))
+            .h(px(size))
+            .flex_shrink_0()
+            .text_color(argb(colour))
+            .into_any_element()
+    }
+
+    /// Lab icon by name (`home`, `settings`, `copy`, `eye`, `send`, `file`,
+    /// `radar`, `clip`, `bell`, `camera`, `desktop`, `phone`, `tablet`,
+    /// `laptop`, `device`, `menu`, `refresh`).
+    pub fn named_icon(name: &str, size: f32, colour: u32) -> AnyElement {
+        let path: &'static str = match name {
+            "home" => "icons/lab-home.svg",
+            "radar" => "icons/lab-radar.svg",
+            "file" => "icons/lab-file.svg",
+            "clip" => "icons/lab-clip.svg",
+            "bell" => "icons/lab-bell.svg",
+            "desktop" => "icons/lab-desktop.svg",
+            "camera" => "icons/lab-camera.svg",
+            "settings" => "icons/lab-settings.svg",
+            "phone" => "icons/lab-phone.svg",
+            "tablet" => "icons/lab-tablet.svg",
+            "laptop" => "icons/lab-laptop.svg",
+            "device" => "icons/lab-device.svg",
+            "send" => "icons/lab-send.svg",
+            "copy" => "icons/lab-copy.svg",
+            "eye" => "icons/lab-eye.svg",
+            "menu" => "icons/lab-menu.svg",
+            "refresh" => "icons/lab-refresh.svg",
+            _ => "icons/lab-file.svg",
+        };
+        svg_icon(path, size, colour)
+    }
+
+    /// Vertical stack of page blocks with the reference 14px rhythm.
+    pub fn stack(children: Vec<AnyElement>) -> AnyElement {
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .pb(px(14.))
+            .children(children)
+            .into_any_element()
+    }
+
+    /// Two equal columns separated by 16px; each column stacks cards with a
+    /// 14px gap.
+    pub fn grid(left: Vec<AnyElement>, right: Vec<AnyElement>) -> AnyElement {
+        div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap(px(16.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
+                    .children(left),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
+                    .children(right),
+            )
+            .into_any_element()
+    }
+
+    /// A 14px design card: solid fill, hairline outline, 18px padding.
+    pub fn card(
+        key: &'static str,
+        p: &Palette,
+        children: impl IntoIterator<Item = impl IntoElement>,
+    ) -> AnyElement {
+        div()
+            .debug_selector(move || key.into())
+            .w_full()
+            .p(px(18.))
+            .rounded(px(14.))
+            .bg(argb(p.card_fill()))
+            .border_1()
+            .border_color(argb(p.design_stroke()))
+            .flex()
+            .flex_col()
+            .children(children)
+            .into_any_element()
+    }
+
+    /// Card heading: a 17px semibold title with optional trailing actions.
+    pub fn card_title(title: &str, trailing: Vec<AnyElement>, p: &Palette) -> AnyElement {
+        div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .mb(px(12.))
+            .min_h(px(28.))
+            .child(
+                div()
+                    .text_size(px(17.))
+                    .line_height(px(24.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(argb(p.text))
+                    .child(title.to_owned()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .children(trailing),
+            )
+            .into_any_element()
+    }
+
+    /// A row with the reference 54px minimum height and a hairline separator
+    /// under every entry except the last.
+    pub fn row(
+        last: bool,
+        p: &Palette,
+        children: impl IntoIterator<Item = impl IntoElement>,
+    ) -> AnyElement {
+        let mut row = div()
+            .w_full()
+            .min_h(px(54.))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(12.))
+            .py(px(9.))
+            .children(children);
+        if !last {
+            row = row.border_b_1().border_color(argb(p.design_stroke()));
+        }
+        row.into_any_element()
+    }
+
+    /// Small accent pill such as `本地互联` or `4 台`.
+    pub fn pill(label: &str, p: &Palette) -> AnyElement {
+        div()
+            .flex_shrink_0()
+            .px(px(8.))
+            .py(px(3.))
+            .rounded(px(20.))
+            .bg(argb(p.bg_tertiary))
+            .text_size(px(11.))
+            .line_height(px(15.))
+            .text_color(argb(p.accent_text))
+            .child(label.to_owned())
+            .into_any_element()
+    }
+
+    /// 42px rounded device tile (13px radius, or a circle on floating
+    /// surfaces) holding the shared device glyph.
+    pub fn device_tile(icon: DeviceIcon, size: f32, round: bool, p: &Palette) -> AnyElement {
+        let mut tile = div()
+            .w(px(size))
+            .h(px(size))
+            .flex_shrink_0()
+            .bg(argb(p.bg_tertiary))
+            .flex()
+            .items_center()
+            .justify_center();
+        tile = if round {
+            tile.rounded_full()
+        } else {
+            tile.rounded(px(13.))
+        };
+        tile.child(icon.draw(size * 0.52, p.accent_text))
+            .into_any_element()
+    }
+
+    /// Two-line text block: title in body strong, caption in muted.
+    pub fn text_block(title: &str, subtitle: &str, p: &Palette) -> AnyElement {
+        div()
+            .flex_1()
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(
+                div()
+                    .text_size(px(BODY.size))
+                    .line_height(px(BODY.line))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(argb(p.text))
+                    .text_ellipsis()
+                    .child(title.to_owned()),
+            )
+            .child(
+                div()
+                    .text_size(px(CAPTION.size))
+                    .line_height(px(CAPTION.line))
+                    .text_color(argb(p.muted()))
+                    .text_ellipsis()
+                    .child(subtitle.to_owned()),
+            )
+            .into_any_element()
+    }
+
+    /// Flat icon button used in tray footers and island actions.
+    pub fn icon_button(
+        id: SharedString,
+        icon_path: &'static str,
+        glyph_size: f32,
+        box_size: f32,
+        colour: u32,
+        p: &Palette,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> AnyElement {
+        div()
+            .id(id.clone())
+            .debug_selector({
+                let id = id.clone();
+                move || id.to_string()
+            })
+            .w(px(box_size))
+            .h(px(box_size))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(BTN_RADIUS))
+            .cursor_pointer()
+            .hover(move |style| style.bg(argb(p.bg_tertiary)))
+            .on_click(on_click)
+            .child(svg_icon(icon_path, glyph_size, colour))
+            .into_any_element()
+    }
+
+    /// Flat label button (transparent fill, soft hover), as used by the tray
+    /// footer and secondary island actions.
+    pub fn flat_button(
+        id: SharedString,
+        icon_path: Option<&'static str>,
+        label: &str,
+        colour: u32,
+        p: &Palette,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> AnyElement {
+        div()
+            .id(id.clone())
+            .debug_selector({
+                let id = id.clone();
+                move || id.to_string()
+            })
+            .h(px(32.))
+            .px(px(10.))
+            .rounded(px(BTN_RADIUS))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .cursor_pointer()
+            .text_size(px(13.))
+            .line_height(px(18.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(argb(colour))
+            .hover(move |style| style.bg(argb(p.bg_tertiary)))
+            .on_click(on_click)
+            .children(icon_path.map(|path| svg_icon(path, 16., colour)))
+            .child(label.to_owned())
+            .into_any_element()
+    }
+
+    /// Callback invoked when external files are dropped onto one radar device
+    /// node: the first argument is the node's protocol-prefixed id.
+    pub type RadarDropHandler =
+        std::rc::Rc<dyn Fn(SharedString, &gpui::ExternalPaths, &mut Window, &mut App)>;
+
+    /// Static concentric radar: rings, the local device in the centre and up
+    /// to four nearby devices around it. No animation and no fake peers.
+    ///
+    /// `on_drop`, when supplied, receives external files dropped onto one of
+    /// the device nodes together with that node's id.
+    pub fn radar(
+        nodes: &[RadarNode<'_>],
+        height: f32,
+        p: &Palette,
+        on_select: impl Fn(SharedString, &mut Window, &mut App) + 'static,
+        on_drop: Option<RadarDropHandler>,
+    ) -> AnyElement {
+        type SelectHandler = std::rc::Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
+        let handler: SelectHandler = std::rc::Rc::new(on_select);
+        let dense = height < 240.;
+        let scale = height / 290.;
+        let node_size = if dense { 38. } else { 44. };
+        let center_size = if dense { 46. } else { 54. };
+        let label_w = if dense { 104. } else { 116. };
+
+        let mut canvas: Vec<AnyElement> = Vec::new();
+        let glow = height * 0.94;
+        canvas.push(
+            div()
+                .absolute()
+                .left(relative(0.5))
+                .top(relative(0.5))
+                .w(px(glow))
+                .h(px(glow))
+                .ml(px(-glow / 2.0))
+                .mt(px(-glow / 2.0))
+                .rounded_full()
+                .bg(argb(p.bg_tertiary))
+                .opacity(0.55)
+                .into_any_element(),
+        );
+        for r in [90.0_f32, 170.0, 250.0] {
+            let d = (r * scale).max(24.0);
+            canvas.push(
+                div()
+                    .absolute()
+                    .left(relative(0.5))
+                    .top(relative(0.5))
+                    .w(px(d))
+                    .h(px(d))
+                    .ml(px(-d / 2.0))
+                    .mt(px(-d / 2.0))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(argb(p.design_stroke()))
+                    .into_any_element(),
+            );
+        }
+
+        // Up to four nodes at the reference diagonal slots; extra devices
+        // remain in the device list beside the radar.
+        const SLOTS: [(f32, f32); 4] = [(0.25, 0.26), (0.75, 0.24), (0.24, 0.76), (0.76, 0.74)];
+        for (slot, node) in nodes.iter().take(4).enumerate() {
+            let (sx, sy) = SLOTS[slot];
+            let id = node.id.to_owned();
+            let click_id = id.clone();
+            let handler = std::rc::Rc::clone(&handler);
+            let drop_handler = on_drop.clone();
+            let border = if node.selected {
+                p.accent
+            } else if node.offline {
+                p.text_tertiary
+            } else {
+                p.design_stroke()
+            };
+            let glyph = if node.offline {
+                p.text_tertiary
+            } else {
+                p.accent_text
+            };
+            let circle = div()
+                .w(px(node_size))
+                .h(px(node_size))
+                .rounded_full()
+                .border_1()
+                .border_color(argb(border))
+                .bg(argb(p.card_fill()))
+                .shadow(vec![soft_shadow(0.10, 10., 3.)])
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(node.device.draw(node_size * 0.46, glyph));
+            let mut tile = div()
+                .id(SharedString::from(format!("radar-node-{slot}")))
+                .debug_selector(move || format!("radar-node-{slot}"))
+                .absolute()
+                .left(relative(sx))
+                .top(relative(sy))
+                .ml(px(-label_w / 2.0))
+                .mt(px(-node_size / 2.0))
+                .w(px(label_w))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(4.))
+                .cursor_pointer()
+                .on_click(move |_, window, cx| {
+                    handler(SharedString::from(click_id.clone()), window, cx);
+                })
+                .child(circle)
+                .child(
+                    div()
+                        .max_w(px(label_w))
+                        .text_size(px(11.))
+                        .line_height(px(14.))
+                        .text_color(argb(if node.offline {
+                            p.text_tertiary
+                        } else {
+                            p.text
+                        }))
+                        .text_ellipsis()
+                        .child(node.name.to_owned()),
+                );
+            if let Some(drop_handler) = drop_handler {
+                tile = tile.on_drop::<gpui::ExternalPaths>(move |paths, window, cx| {
+                    drop_handler(SharedString::from(id.clone()), paths, window, cx);
+                });
+            }
+            canvas.push(tile.into_any_element());
+        }
+
+        canvas.push(
+            div()
+                .debug_selector(|| "radar-local".into())
+                .absolute()
+                .left(relative(0.5))
+                .top(relative(0.5))
+                .ml(px(-label_w / 2.0))
+                .mt(px(-center_size / 2.0))
+                .w(px(label_w))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .w(px(center_size))
+                        .h(px(center_size))
+                        .rounded_full()
+                        .bg(argb(p.accent))
+                        .shadow(vec![soft_shadow(0.22, 14., 5.)])
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(named_icon("laptop", center_size * 0.48, p.on_accent)),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .font_weight(Weight::SEMIBOLD)
+                        .text_color(argb(p.text))
+                        .child("本机"),
+                )
+                .into_any_element(),
+        );
+
+        div()
+            .debug_selector(|| "radar-panel".into())
+            .w_full()
+            .h(px(height))
+            .relative()
+            .overflow_hidden()
+            .rounded(px(12.))
+            .children(canvas)
+            .into_any_element()
+    }
+
+    /// The short muted hint under the radar or an empty section.
+    pub fn hint(message: &str, p: &Palette) -> AnyElement {
+        div()
+            .text_size(px(12.))
+            .line_height(px(16.))
+            .text_color(argb(p.muted()))
+            .child(message.to_owned())
+            .into_any_element()
+    }
+
+    /// The soft hero card with a diagonal gradient (`soft` → `solid`).
+    pub fn hero(p: &Palette, children: impl IntoIterator<Item = impl IntoElement>) -> AnyElement {
+        div()
+            .debug_selector(|| "lab-hero".into())
+            .w_full()
+            .p(px(24.))
+            .rounded(px(14.))
+            .border_1()
+            .border_color(argb(p.design_stroke()))
+            .bg(linear_gradient(
+                115.,
+                linear_color_stop(argb(p.bg_tertiary), 0.),
+                linear_color_stop(argb(p.card_fill()), 1.),
+            ))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .children(children)
+            .into_any_element()
+    }
+
+    /// The dashed quick-send drop zone from the reference, shared by the
+    /// transfers page and (compactly) by the island.
+    pub fn drop_zone(
+        hover: &HoverFlag,
+        drag_over: &HoverFlag,
+        p: &Palette,
+        children: impl IntoIterator<Item = impl IntoElement>,
+    ) -> AnyElement {
+        let accent_tint = |alpha: u32| (p.accent & 0x00FF_FFFF) | (alpha << 24);
+        div()
+            .id("drop-zone")
+            .debug_selector(|| "drop-zone".into())
+            .relative()
+            .w_full()
+            .rounded(px(12.))
+            .bg(argb(p.bg_tertiary))
+            .overflow_hidden()
+            .child(
+                div()
+                    .absolute()
+                    .size_full()
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_dashed()
+                    .border_color(argb(p.accent)),
+            )
+            .child(fade_layer(
+                "drop-zone-hover",
+                hover,
+                accent_tint(0x0F),
+                None,
+                12.,
+            ))
+            .child(fade_layer(
+                "drop-zone-drag",
+                drag_over,
+                accent_tint(0x22),
+                None,
+                12.,
+            ))
+            .child(
+                div()
+                    .w_full()
+                    .p(px(24.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(4.))
+                    .children(children),
+            )
+            .into_any_element()
+    }
+
+    /// A plain section label such as `已连接的小米设备`.
+    pub fn section_label(label: &str, p: &Palette) -> AnyElement {
+        div()
+            .text_size(px(13.))
+            .line_height(px(18.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(argb(p.text))
+            .child(label.to_owned())
+            .into_any_element()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn critical_button_keeps_system_fill_opaque_in_high_contrast() {
+        let mut p = LIGHT;
+        p.high_contrast = true;
+        p.critical = 0xFF12_3456;
+        assert_eq!(ButtonVariant::Critical.hover(&p), p.critical);
+        assert_eq!(ButtonVariant::Critical.pressed(&p), p.critical);
+        p.high_contrast = false;
+        assert_eq!(ButtonVariant::Critical.hover(&p), 0xE612_3456);
+        assert_eq!(ButtonVariant::Critical.pressed(&p), 0xCC12_3456);
+    }
+
+    #[test]
+    fn device_icons_do_not_guess_from_names() {
+        assert_eq!(DeviceIcon::xiaomi(None), DeviceIcon::Phone);
+        assert_eq!(DeviceIcon::xiaomi(Some(99)), DeviceIcon::Phone);
+        assert_eq!(DeviceIcon::xiaomi(Some(2)), DeviceIcon::Tablet);
+        assert_eq!(DeviceIcon::xiaomi(Some(21)), DeviceIcon::Desktop);
+        assert_eq!(DeviceIcon::localsend("My Laptop"), DeviceIcon::Generic);
+        assert_eq!(DeviceIcon::localsend("laptop"), DeviceIcon::Laptop);
+        assert_eq!(DeviceIcon::localsend("mobile"), DeviceIcon::Phone);
+    }
 
     /// A fade layer must play a fresh animation on every transition: the
     /// animation direction is part of the id, so showing and leaving cannot
@@ -3062,7 +3408,7 @@ mod tests {
         assert_eq!(light.success_bg, 0xFFDF_F6DD);
         assert_eq!(light.critical_bg, 0xFFFD_E7E9);
         assert_eq!(light.caution_bg, 0xFFFF_F4CE);
-        assert_eq!(light.attention, 0xFF00_78D4);
+        assert_eq!(light.attention, 0xFF08_6BDC);
         let dark = palette(WindowAppearance::Dark);
         assert_eq!(dark.success_bg, 0xFF39_3D1B);
         assert_eq!(dark.critical_bg, 0xFF44_2726);
@@ -3090,21 +3436,58 @@ mod tests {
         assert_eq!(NAV_ITEM_H, 40.0);
     }
 
-    /// The design tokens are the MiConnect Lite palette, not approximations.
+    /// The design colours come from the MILocalConnect-UI reference tokens.
     #[test]
-    fn design_tokens_match_the_lite_design() {
+    fn design_tokens_match_the_ui_reference() {
         let light = palette(WindowAppearance::Light);
-        assert_eq!(light.bg, 0xFFF3_F3F3);
-        assert_eq!(light.surface(), 0xFFFF_FFFF);
-        assert_eq!(light.card_fill(), 0xFFF3_F3F3);
-        assert_eq!(light.design_stroke(), 0xFFE1_E1E1);
-        assert_eq!(light.muted(), 0xFF61_6161);
+        assert_eq!(light.bg, 0xFFED_F3FA);
+        assert_eq!(light.surface(), 0xD9FF_FFFF);
+        assert_eq!(light.card_fill(), 0xFFFF_FFFF);
+        assert_eq!(light.design_stroke(), 0xFFDB_E4EE);
+        assert_eq!(light.muted(), 0xFF65_758A);
+        assert_eq!(light.text, 0xFF18_263A);
+        assert_eq!(light.accent, 0xFF08_6BDC);
         let dark = palette(WindowAppearance::Dark);
-        assert_eq!(dark.bg, 0xFF20_2020);
-        assert_eq!(dark.surface(), 0xFF29_2929);
-        assert_eq!(dark.design_stroke(), 0xFF40_4040);
-        assert_eq!(dark.muted(), 0xFFB5_B5B5);
-        assert_eq!(dark.accent, 0xFF60_CDFF);
+        assert_eq!(dark.bg, 0xFF17_2333);
+        assert_eq!(dark.surface(), 0xED20_2E40);
+        assert_eq!(dark.card_fill(), 0xFF24_3246);
+        assert_eq!(dark.design_stroke(), 0xFF39_4B61);
+        assert_eq!(dark.muted(), 0xFFAA_BBD0);
+        assert_eq!(dark.text, 0xFFED_F4FF);
+        assert_eq!(dark.accent, 0xFF79_B8FF);
+        assert_eq!(dark.on_accent, 0xFF18_263A);
+    }
+
+    /// Radii and spacing follow the reference style; both appearances expose
+    /// their own copy so dark can diverge without changing a call site.
+    #[test]
+    fn design_geometry_and_type_are_centralised() {
+        for p in [
+            palette(WindowAppearance::Light),
+            palette(WindowAppearance::Dark),
+        ] {
+            assert_eq!(
+                (
+                    p.design.radius.control,
+                    p.design.radius.panel,
+                    p.design.radius.card,
+                    p.design.radius.window,
+                ),
+                (8.0, 12.0, 14.0, 16.0)
+            );
+            assert_eq!(
+                (
+                    p.design.spacing.xs,
+                    p.design.spacing.sm,
+                    p.design.spacing.md,
+                    p.design.spacing.lg,
+                    p.design.spacing.xl,
+                    p.design.spacing.xxl,
+                ),
+                (4.0, 8.0, 12.0, 16.0, 24.0, 32.0)
+            );
+            assert_eq!(p.design.font_family, "Segoe UI Variable");
+        }
     }
 
     #[test]

@@ -10,9 +10,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod appearance;
 mod autostart;
 mod ble;
 mod camera;
+mod drag_hotzone;
 mod drop_shelf;
 mod input;
 mod localsend;
@@ -23,6 +25,7 @@ mod screenshot;
 mod service;
 mod settings;
 mod tray;
+mod tray_panel;
 mod trust;
 mod ui;
 mod update;
@@ -89,6 +92,23 @@ impl gpui::AssetSource for Icons {
             "icons/history-regular.svg" => include_bytes!("../assets/icons/history-regular.svg"),
             "icons/warning-regular.svg" => include_bytes!("../assets/icons/warning-regular.svg"),
             "icons/cast-regular.svg" => include_bytes!("../assets/icons/cast-regular.svg"),
+            "icons/lab-bell.svg" => include_bytes!("../assets/icons/lab-bell.svg"),
+            "icons/lab-camera.svg" => include_bytes!("../assets/icons/lab-camera.svg"),
+            "icons/lab-clip.svg" => include_bytes!("../assets/icons/lab-clip.svg"),
+            "icons/lab-copy.svg" => include_bytes!("../assets/icons/lab-copy.svg"),
+            "icons/lab-desktop.svg" => include_bytes!("../assets/icons/lab-desktop.svg"),
+            "icons/lab-device.svg" => include_bytes!("../assets/icons/lab-device.svg"),
+            "icons/lab-eye.svg" => include_bytes!("../assets/icons/lab-eye.svg"),
+            "icons/lab-file.svg" => include_bytes!("../assets/icons/lab-file.svg"),
+            "icons/lab-home.svg" => include_bytes!("../assets/icons/lab-home.svg"),
+            "icons/lab-laptop.svg" => include_bytes!("../assets/icons/lab-laptop.svg"),
+            "icons/lab-menu.svg" => include_bytes!("../assets/icons/lab-menu.svg"),
+            "icons/lab-phone.svg" => include_bytes!("../assets/icons/lab-phone.svg"),
+            "icons/lab-radar.svg" => include_bytes!("../assets/icons/lab-radar.svg"),
+            "icons/lab-refresh.svg" => include_bytes!("../assets/icons/lab-refresh.svg"),
+            "icons/lab-send.svg" => include_bytes!("../assets/icons/lab-send.svg"),
+            "icons/lab-settings.svg" => include_bytes!("../assets/icons/lab-settings.svg"),
+            "icons/lab-tablet.svg" => include_bytes!("../assets/icons/lab-tablet.svg"),
             _ => return Ok(None),
         };
         Ok(Some(std::borrow::Cow::Borrowed(bytes)))
@@ -144,6 +164,93 @@ impl SingleInstance {
 /// Handle to the panel window, shared with the tray thread via the poller.
 static PANEL_HANDLE: std::sync::OnceLock<gpui::WindowHandle<app::RootView>> =
     std::sync::OnceLock::new();
+thread_local! {
+    static FLYOUT: std::cell::RefCell<FlyoutState> = const { std::cell::RefCell::new(FlyoutState::Closed) };
+}
+
+enum FlyoutState {
+    Closed,
+    Opening,
+    Open(gpui::WindowHandle<tray_panel::TrayPanelView>),
+}
+
+/// Reconcile on the GPUI thread, outside the RootView update that requested it.
+pub(crate) fn reconcile_flyout(cx: &mut App) {
+    let desired = tray::flyout_requested();
+    let state =
+        FLYOUT.with(|state| std::mem::replace(&mut *state.borrow_mut(), FlyoutState::Closed));
+    match (desired, state) {
+        (false, FlyoutState::Open(handle)) => {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+        (true, FlyoutState::Closed) => {
+            FLYOUT.with(|state| *state.borrow_mut() = FlyoutState::Opening);
+            let revision = tray::flyout_revision();
+            let flyout_height = f32::from(settings::Settings::load().effective_tray_panel_height());
+            let bounds = Bounds::new(
+                point(px(200.0), px(12.0)),
+                size(px(tray::FLYOUT_W), px(flyout_height)),
+            );
+            let opening = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    is_resizable: false,
+                    is_minimizable: false,
+                    focus: false,
+                    show: false,
+                    kind: WindowKind::PopUp,
+                    window_background: WindowBackgroundAppearance::Opaque,
+                    titlebar: Some(TitlebarOptions {
+                        title: Some(SharedString::from("MILocalConnect 托盘面板")),
+                        // A transparent titlebar hides the frame through
+                        // WM_NCCALCSIZE so the flyout has no system caption
+                        // strip above its own header.
+                        appears_transparent: true,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                |window, cx| {
+                    if let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window)
+                        && let raw_window_handle::RawWindowHandle::Win32(raw) = handle.as_raw()
+                    {
+                        let hwnd = windows::Win32::Foundation::HWND(
+                            raw.hwnd.get() as *mut core::ffi::c_void
+                        );
+                        // Square window corners so the rectangular flyout has
+                        // no Win11 rounded mask cutting its corners.
+                        let _ = appearance::set_window_corner(hwnd, false);
+                    }
+                    let root = PANEL_HANDLE
+                        .get()
+                        .expect("main panel handle initialized")
+                        .entity(cx)
+                        .expect("main panel entity is alive");
+                    cx.new(|cx| tray_panel::TrayPanelView::new(root, window, cx))
+                },
+            );
+            cx.spawn(async move |cx| match opening.await {
+                Ok(handle) => {
+                    FLYOUT.with(|state| *state.borrow_mut() = FlyoutState::Open(handle));
+                    let revision = tray::flyout_revision();
+                    if revision & 1 != 0 && !tray::show_flyout_window() {
+                        eprintln!("<- 无法显示或激活托盘面板");
+                        tray::dismiss_flyout_revision(revision);
+                    }
+                    cx.update(reconcile_flyout);
+                }
+                Err(error) => {
+                    eprintln!("<- 无法创建托盘面板：{error}");
+                    FLYOUT.with(|state| *state.borrow_mut() = FlyoutState::Closed);
+                    tray::dismiss_flyout_revision(revision);
+                    cx.update(reconcile_flyout);
+                }
+            })
+            .detach();
+        }
+        (_, state) => FLYOUT.with(|slot| *slot.borrow_mut() = state),
+    }
+}
 
 fn main() {
     // Documentation screenshots: park the panel off-screen, stage it, capture,
@@ -198,15 +305,23 @@ fn main() {
                     kind: WindowKind::Normal,
                     // The panel fades in over the desktop, so the window must
                     // not clear to opaque white before the first painted frame.
-                    window_background: WindowBackgroundAppearance::Transparent,
+                    window_background: WindowBackgroundAppearance::Opaque,
                     titlebar: Some(TitlebarOptions {
                         title: Some(SharedString::from("MILocalConnect")),
-                        appears_transparent: true,
+                        appears_transparent: false,
                         ..Default::default()
                     }),
                     ..Default::default()
                 },
                 |window, cx| {
+                    if let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window)
+                        && let raw_window_handle::RawWindowHandle::Win32(raw) = handle.as_raw()
+                    {
+                        let hwnd = windows::Win32::Foundation::HWND(
+                            raw.hwnd.get() as *mut core::ffi::c_void
+                        );
+                        let _ = appearance::apply_backdrop(hwnd, false);
+                    }
                     window.on_window_should_close(cx, |_window, cx| {
                         if tray::quit_requested() || QUITTING.load(Ordering::SeqCst) {
                             return true;
@@ -249,7 +364,11 @@ fn main() {
                     return;
                 }
                 if let Ok(root) = panel.entity(cx) {
-                    let (shelf_x, shelf_y) = tray::shelf_origin_dips().unwrap_or((200.0, 12.0));
+                    let (shelf_x, shelf_y) = tray::shelf_origin_dips(
+                        settings::DropShelfPosition::default(),
+                        settings::default_drop_shelf_offset(),
+                    )
+                    .unwrap_or((200.0, 12.0));
                     let bounds = Bounds::new(
                         point(px(shelf_x), px(shelf_y)),
                         size(px(drop_shelf::SHELF_W), px(drop_shelf::SHELF_H)),
@@ -316,6 +435,17 @@ mod asset_tests {
             logo.starts_with(b"\x89PNG\r\n\x1a\n"),
             "brand logo must be a valid PNG"
         );
+        for path in ["icons/lab-menu.svg", "icons/lab-refresh.svg"] {
+            let bytes = Icons
+                .load(path)
+                .expect("load lab icon")
+                .unwrap_or_else(|| panic!("missing embedded lab icon: {path}"));
+            let text = std::str::from_utf8(&bytes).expect("icon SVG must be UTF-8");
+            assert!(
+                text.trim_start().starts_with("<svg") && text.trim_end().ends_with("</svg>"),
+                "malformed SVG asset: {path}"
+            );
+        }
         for glyph in [
             Icon::Checkmark,
             Icon::Power,

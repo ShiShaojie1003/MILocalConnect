@@ -81,6 +81,8 @@ pub enum ServiceEvent {
     },
     /// A send to a phone finished.
     SendFinished {
+        /// UI-host request id returned by [`Service::send`].
+        request_id: u64,
         /// Files delivered.
         files: usize,
         /// Total bytes delivered.
@@ -89,7 +91,12 @@ pub enum ServiceEvent {
         peer: String,
     },
     /// A send to a phone failed.
-    SendFailed(String),
+    SendFailed {
+        /// UI-host request id returned by [`Service::send`].
+        request_id: u64,
+        /// Human-readable error description.
+        error: String,
+    },
     /// A synced phone forwarded a lock-screen notification (`notifi_trans`).
     PhoneNotification {
         /// Peer short device id.
@@ -134,8 +141,10 @@ pub enum ServiceEvent {
     ClipboardReceived {
         /// Source device short id.
         source_did: String,
-        /// Truncated preview of the received text, for the sync log.
+        /// Truncated preview of the received text, for summaries and diagnostics.
         preview: String,
+        /// Full text received from the daemon; retained only in memory by the UI.
+        text: String,
         /// Total Unicode scalar count of the received text.
         char_count: usize,
     },
@@ -147,6 +156,8 @@ pub enum ServiceEvent {
         channel: String,
         /// Truncated preview of the text that was sent, for the sync log.
         preview: String,
+        /// Full text that was actually sent, for the sync log and copy.
+        text: String,
     },
     /// Free-form log line.
     Log(String),
@@ -221,6 +232,9 @@ pub struct Service {
     /// loopback datagram to it wakes `recv_from` so queued commands run
     /// immediately instead of waiting up to the 500 ms idle poll.
     listen_port: Arc<AtomicU16>,
+    /// Monotonic id assigned to each outbound send request so UI surfaces can
+    /// correlate completion events with the request they submitted.
+    next_send_id: u64,
 }
 
 /// Cloneable handle for UI-owned workers (such as a mirror session) to report
@@ -287,6 +301,7 @@ impl Service {
             strict_discovery: false,
             commands: None,
             listen_port: Arc::new(AtomicU16::new(0)),
+            next_send_id: 0,
         }
     }
 
@@ -814,17 +829,22 @@ impl Service {
     /// Sends files to a discovered phone.
     ///
     /// The transfer runs on its own thread and reports `SendFinished` or
-    /// `SendFailed`. Refuses to start while another job holds the busy flag.
-    pub fn send(&mut self, peer: &Discovered, files: Vec<PathBuf>) -> bool {
-        let Some(identity) = self.identity.0 else {
-            return false;
-        };
+    /// `SendFailed` tagged with the returned request id. Refuses to start
+    /// while another job holds the busy flag.
+    pub fn send(&mut self, peer: &Discovered, files: Vec<PathBuf>) -> Option<u64> {
+        let identity = self.identity.0?;
         if files.is_empty() {
-            return false;
+            return None;
         }
         if self.busy.swap(true, Ordering::SeqCst) {
-            return false;
+            return None;
         }
+        let Ok(addr) = format!("{}:{}", peer.ip, peer.port).parse() else {
+            self.busy.store(false, Ordering::SeqCst);
+            return None;
+        };
+        self.next_send_id = self.next_send_id.wrapping_add(1).max(1);
+        let request_id = self.next_send_id;
         let events = Arc::clone(&self.events);
         let busy = Arc::clone(&self.busy);
         let bundle = if self.use_account {
@@ -837,10 +857,6 @@ impl Service {
         };
         let name = self.name.clone();
         let peer_name = peer.name.clone();
-        let Ok(addr) = format!("{}:{}", peer.ip, peer.port).parse() else {
-            self.busy.store(false, Ordering::SeqCst);
-            return false;
-        };
         let spawned = thread::Builder::new()
             .name("mcl-native-send".to_owned())
             .spawn(move || {
@@ -858,6 +874,7 @@ impl Service {
                         &events,
                         None,
                         ServiceEvent::SendFinished {
+                            request_id,
                             files: report.files_sent,
                             bytes: report.total_bytes,
                             peer: peer_name,
@@ -866,16 +883,19 @@ impl Service {
                     Err(error) => queue_event(
                         &events,
                         None,
-                        ServiceEvent::SendFailed(format!("发送到 {peer_name} 失败：{error}")),
+                        ServiceEvent::SendFailed {
+                            request_id,
+                            error: format!("发送到 {peer_name} 失败：{error}"),
+                        },
                     ),
                 }
                 busy.store(false, Ordering::SeqCst);
             });
         if spawned.is_err() {
             self.busy.store(false, Ordering::SeqCst);
-            return false;
+            return None;
         }
-        true
+        Some(request_id)
     }
 
     /// Whether a discovery round or a send is running.
@@ -957,20 +977,23 @@ fn map_event(event: NativeEvent) -> ServiceEvent {
             source_did,
             preview,
             char_count,
-            ..
+            text,
         } => ServiceEvent::ClipboardReceived {
             source_did,
             preview,
+            text,
             char_count,
         },
         NativeEvent::ClipboardSent {
             sequence,
             channel,
             preview,
+            text,
         } => ServiceEvent::ClipboardSent {
             sequence,
             channel,
             preview,
+            text,
         },
         NativeEvent::PhoneNotificationReceived {
             peer_did,
@@ -1036,10 +1059,12 @@ mod tests {
             ServiceEvent::ClipboardReceived {
                 source_did,
                 preview,
+                text,
                 char_count,
             } => {
                 assert_eq!(source_did, "28DD5FF0");
                 assert_eq!(preview, "手机复制的文本");
+                assert_eq!(text, "手机复制的文本");
                 assert_eq!(char_count, 7);
             }
             other => panic!("expected ClipboardReceived, got {other:?}"),
@@ -1049,16 +1074,19 @@ mod tests {
             sequence: 4,
             channel: "mesh".to_owned(),
             preview: "本机复制的文本".to_owned(),
+            text: "本机复制的文本（完整内容）".to_owned(),
         });
         match sent {
             ServiceEvent::ClipboardSent {
                 sequence,
                 channel,
                 preview,
+                text,
             } => {
                 assert_eq!(sequence, 4);
                 assert_eq!(channel, "mesh");
                 assert_eq!(preview, "本机复制的文本");
+                assert_eq!(text, "本机复制的文本（完整内容）");
             }
             other => panic!("expected ClipboardSent, got {other:?}"),
         }
