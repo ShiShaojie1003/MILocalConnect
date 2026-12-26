@@ -651,6 +651,10 @@ pub struct RootView {
     account_hash: String,
     /// Files picked for the next send, empty until the user chooses some.
     picked: Vec<std::path::PathBuf>,
+    /// Device chosen from the tray radar. The next accepted file selection is
+    /// sent straight to it instead of being staged for a manual target pick;
+    /// cancelled dialogs clear it so a later shelf pick is never redirected.
+    pending_tray_target: Option<String>,
     /// Human-readable label of the outgoing files, for the history row.
     pending_send_name: String,
     /// While an mDNS discovery round is running.
@@ -774,6 +778,11 @@ pub struct RootView {
     shelf_window: Option<gpui::WindowHandle<crate::drop_shelf::DropShelfView>>,
     /// Whether the shelf window is currently on screen.
     shelf_visible: bool,
+    /// Whether Settings is previewing the shelf for drag-to-reposition editing.
+    shelf_placement_editing: bool,
+    /// Whether the rich tray panel's manual quick-send opened the shelf. This
+    /// is an explicit user action, so an empty picker stays up until closed.
+    shelf_manual_open: bool,
     /// When to auto-hide the shelf (after drag release or a started send).
     shelf_hide_at: Option<Instant>,
     /// Outbound send request id submitted by the shelf, if still in flight.
@@ -786,7 +795,9 @@ pub struct RootView {
     shelf_expanded: bool,
     /// Whether an internal file drag is currently over the shelf window.
     shelf_drag_over: bool,
-    /// Grace deadline before hiding a dragging shelf that lost its drag.
+    /// Grace deadline before hiding an empty shelf after its drag ended.
+    /// This is kept separately from the derived phase: once a drag leaves,
+    /// the phase immediately becomes `Idle`, so it cannot drive the hide.
     shelf_drag_lost_at: Option<Instant>,
     /// Last Xiaomi device chosen in the shelf, kept for retry.
     shelf_last_target: Option<crate::drop_shelf::ShelfTarget>,
@@ -886,10 +897,39 @@ impl RootView {
         crate::tray::show_panel();
     }
 
-    /// Opens the device radar page from the tray flyout.
-    pub(crate) fn tray_open_radar(&mut self, _cx: &mut Context<Self>) {
-        self.tab = Tab::Share;
-        crate::tray::show_panel();
+    /// Clicking a device on the tray radar picks files and sends them to that
+    /// device. The native picker runs modally; its accepted selection is
+    /// dispatched from the poll loop without replacing files staged elsewhere.
+    pub(crate) fn tray_send_files_to(&mut self, device_id: String, cx: &mut Context<Self>) {
+        let is_known = self
+            .peers
+            .iter()
+            .any(|peer| format!("mi:{}", peer.did) == device_id)
+            || self
+                .localsend
+                .peers
+                .iter()
+                .any(|peer| peer.id() == device_id);
+        if !is_known {
+            self.push_log(LogEntry::warn("目标设备已离线，无法发送文件"));
+            self.banner = Some(Banner::error("目标设备已离线，请刷新后重试"));
+            cx.notify();
+            return;
+        }
+        if self.service.is_busy() {
+            self.log
+                .push(LogEntry::warn("已有任务正在进行，请稍候再试"));
+            self.banner = Some(Banner::error("已有任务正在进行，请稍候再试"));
+            cx.notify();
+            return;
+        }
+        if !SERVICE_ENABLED.load(Ordering::SeqCst) || NATIVE_DIALOG_ACTIVE.load(Ordering::SeqCst) {
+            return;
+        }
+        self.pending_tray_target = Some(device_id);
+        if !self.pick_files() {
+            self.pending_tray_target = None;
+        }
     }
 
     /// Broadcasts discovery on every running protocol (Xiaomi and LocalSend).
@@ -955,10 +995,16 @@ impl RootView {
         paths: &[std::path::PathBuf],
         cx: &mut Context<Self>,
     ) {
+        self.radar_drop_peer_detached(id, paths);
+        cx.notify();
+    }
+
+    /// Core radar send without a repaint handle, shared with the tray picker
+    /// result consumed by `poll` (which reports through its return value).
+    fn radar_drop_peer_detached(&mut self, id: &str, paths: &[std::path::PathBuf]) {
         let files = mc_daemon::native_send::expand_send_paths(paths);
         if files.is_empty() {
             self.push_log(LogEntry::warn("拖入路径中未找到可发送的常规文件"));
-            cx.notify();
             return;
         }
         let count = files.len();
@@ -969,12 +1015,11 @@ impl RootView {
             .cloned()
         {
             let name = peer.name.clone();
-            self.send_files_now(peer, files, cx);
+            self.send_files_now(peer, files);
             self.banner = Some(Banner::transient(
                 "已加入发送",
                 format!("{count} 个文件 → {name}"),
             ));
-            cx.notify();
             return;
         }
         let Some(local) = self
@@ -986,14 +1031,12 @@ impl RootView {
         else {
             self.push_log(LogEntry::warn("目标设备已离线，无法发送文件"));
             self.banner = Some(Banner::error("目标设备已离线，请刷新后重试"));
-            cx.notify();
             return;
         };
         if !self.localsend.is_running() {
             self.banner = Some(Banner::error(
                 "LocalSend 协议未启用，请先在设置 → 协议中开启",
             ));
-            cx.notify();
             return;
         }
         let stamp = std::time::SystemTime::now()
@@ -1023,7 +1066,6 @@ impl RootView {
             self.localsend.note_peer_error(&local.id(), message.clone());
             self.banner = Some(Banner::error(message));
         }
-        cx.notify();
     }
 
     /// Builds the panel, starts the receiver if configured, and polls events.
@@ -1195,6 +1237,7 @@ impl RootView {
             did: String::new(),
             account_hash: String::new(),
             picked: Vec::new(),
+            pending_tray_target: None,
             pending_send_name: String::new(),
             discovering: false,
             strict_peer_refresh: false,
@@ -1244,6 +1287,8 @@ impl RootView {
             switch_paints: std::cell::RefCell::new(std::collections::HashMap::new()),
             shelf_window: None,
             shelf_visible: false,
+            shelf_placement_editing: false,
+            shelf_manual_open: false,
             shelf_hide_at: None,
             shelf_task: None,
             shelf_outcome: None,
@@ -1256,7 +1301,7 @@ impl RootView {
             shelf_local_task: None,
             shelf_progress: None,
             shelf_message: None,
-            shelf_applied_size: (crate::drop_shelf::SHELF_W, crate::drop_shelf::SHELF_H),
+            shelf_applied_size: crate::drop_shelf::shelf_window_size(false, 0),
             shelf_reposition_pending: false,
             shelf_hot_was_active: false,
             update_state: UpdateState::Idle,
@@ -1279,10 +1324,7 @@ impl RootView {
                 Arc::new(|| {}),
             );
         }
-        crate::tray::configure_hotzone(
-            view.settings.drop_shelf_position,
-            view.settings.effective_drop_shelf_offset(),
-        );
+        crate::tray::configure_hotzone(view.settings.drop_shelf_placement());
         view.spawn_poller(cx);
         view
     }
@@ -1340,12 +1382,22 @@ impl RootView {
 
     /// Whether the shelf is anchored at the bottom edge (picker expands upward).
     pub(crate) fn shelf_is_bottom(&self) -> bool {
-        self.settings.drop_shelf_position.is_bottom()
+        self.settings.drop_shelf_placement().is_bottom()
+    }
+
+    /// Whether the shelf is currently shown only for position editing.
+    pub(crate) fn shelf_placement_editing(&self) -> bool {
+        self.shelf_placement_editing
     }
 
     /// Number of files staged in the shelf.
     pub(crate) fn shelf_files_len(&self) -> usize {
         self.shelf_files.len()
+    }
+
+    /// The files the staged capsule can hand to an external OLE drop target.
+    pub(crate) fn shelf_files_for_drag(&self) -> Vec<std::path::PathBuf> {
+        self.shelf_files.clone()
     }
 
     /// Whether the expanded device picker is open.
@@ -1362,6 +1414,18 @@ impl RootView {
             self.shelf_sending(),
             self.shelf_outcome.as_ref(),
         )
+    }
+
+    /// Whether the shelf is only an empty drag-preview and should disappear
+    /// once the drag has left. Staged files, sends and outcomes keep it up.
+    fn shelf_hover_is_transient(&self, hot_active: bool) -> bool {
+        self.shelf_visible
+            && self.shelf_files.is_empty()
+            && !self.shelf_sending()
+            && self.shelf_outcome.is_none()
+            && !self.shelf_manual_open
+            && !hot_active
+            && !self.shelf_drag_over
     }
 
     /// Transient hint shown while sending or after a rejected drop.
@@ -1389,8 +1453,10 @@ impl RootView {
 
     /// Clears temporary shelf staging and send state without touching the window.
     fn shelf_clear_state(&mut self) {
+        crate::shelf_drag_out::reset();
         self.shelf_files.clear();
         self.shelf_expanded = false;
+        self.shelf_manual_open = false;
         self.shelf_drag_over = false;
         self.shelf_drag_lost_at = None;
         self.shelf_last_target = None;
@@ -1404,16 +1470,83 @@ impl RootView {
     }
 
     /// Places and shows the shelf window at the configured anchor.
-    fn show_shelf_at_anchor(&mut self) {
+    fn show_shelf_at_anchor(&mut self, cx: &mut Context<Self>) {
+        let rows = self.shelf_peers().len() + self.shelf_local_peers().len();
+        let desired = crate::drop_shelf::shelf_window_size(self.shelf_expanded, rows);
+        if let Some(shelf) = self.shelf_window {
+            let _ = shelf.update(cx, |_view, window, _cx| {
+                window.resize(gpui::size(gpui::px(desired.0), gpui::px(desired.1)));
+            });
+        }
+        self.shelf_applied_size = desired;
         crate::tray::position_shelf_window(
-            self.settings.drop_shelf_position,
-            self.settings.effective_drop_shelf_offset(),
+            self.settings.drop_shelf_placement(),
+            self.shelf_expanded,
+            rows,
         );
         crate::tray::show_shelf_window();
         self.shelf_visible = true;
         self.shelf_hide_at = None;
         self.shelf_drag_lost_at = None;
         crate::tray::notify_shelf_visibility(true);
+    }
+
+    /// Shows a preview capsule for dragging the island to a new position.
+    pub(crate) fn begin_shelf_placement_editing(&mut self, cx: &mut Context<Self>) {
+        if self.shelf_placement_editing || self.shelf_sending() {
+            return;
+        }
+        self.shelf_placement_editing = true;
+        self.shelf_clear_state();
+        let collapsed = crate::drop_shelf::shelf_window_size(false, 0);
+        if let Some(shelf) = self.shelf_window {
+            let _ = shelf.update(cx, |_view, window, _cx| {
+                window.resize(gpui::size(gpui::px(collapsed.0), gpui::px(collapsed.1)));
+            });
+        }
+        self.shelf_applied_size = collapsed;
+        self.shelf_reposition_pending = false;
+        crate::tray::position_shelf_window(self.settings.drop_shelf_placement(), false, 0);
+        crate::tray::show_shelf_window();
+        self.shelf_visible = true;
+        crate::tray::notify_shelf_visibility(true);
+        cx.notify();
+    }
+
+    /// Saves the dragged window position and returns to hidden-until-dragged.
+    pub(crate) fn save_shelf_placement_edit(&mut self, cx: &mut Context<Self>) {
+        if !self.shelf_placement_editing {
+            return;
+        }
+        let Some((x, y)) = crate::tray::current_shelf_placement() else {
+            return;
+        };
+        self.settings.set_drop_shelf_placement(x, y);
+        self.settings.save();
+        crate::tray::end_shelf_drag();
+        self.shelf_placement_editing = false;
+        self.shelf_clear_state();
+        crate::tray::hide_shelf_window();
+        self.shelf_visible = false;
+        self.shelf_reposition_pending = false;
+        crate::tray::notify_shelf_visibility(false);
+        crate::tray::configure_hotzone(self.settings.drop_shelf_placement());
+        cx.notify();
+    }
+
+    /// Leaves placement editing without changing the saved position.
+    pub(crate) fn cancel_shelf_placement_edit(&mut self, cx: &mut Context<Self>) {
+        if !self.shelf_placement_editing {
+            return;
+        }
+        crate::tray::end_shelf_drag();
+        self.shelf_placement_editing = false;
+        self.shelf_clear_state();
+        crate::tray::hide_shelf_window();
+        self.shelf_visible = false;
+        self.shelf_reposition_pending = false;
+        crate::tray::notify_shelf_visibility(false);
+        cx.notify();
     }
 
     /// Adjusts the persisted bottom lift for the quick-send shelf and
@@ -1426,14 +1559,13 @@ impl RootView {
         );
         self.settings.drop_shelf_offset = u16::try_from(clamped).unwrap_or(0);
         self.settings.save();
-        crate::tray::configure_hotzone(
-            self.settings.drop_shelf_position,
-            self.settings.effective_drop_shelf_offset(),
-        );
+        crate::tray::configure_hotzone(self.settings.drop_shelf_placement());
         if crate::tray::is_shelf_window_visible() {
+            let rows = self.shelf_peers().len() + self.shelf_local_peers().len();
             crate::tray::position_shelf_window(
-                self.settings.drop_shelf_position,
-                self.settings.effective_drop_shelf_offset(),
+                self.settings.drop_shelf_placement(),
+                self.shelf_expanded,
+                rows,
             );
         }
         cx.notify();
@@ -1645,21 +1777,31 @@ impl RootView {
         cx.notify();
     }
 
-    /// Expands or collapses the device picker under the capsule.
+    /// Opens the device picker under the capsule. Kept separate from the
+    /// collapse control so a second click on "选择设备" never hides the list.
     pub(crate) fn shelf_toggle_choose(&mut self, cx: &mut Context<Self>) {
         if self.shelf_files.is_empty() || self.shelf_sending() {
             return;
         }
-        self.shelf_expanded = !self.shelf_expanded;
-        if self.shelf_expanded {
+        if !self.shelf_expanded {
+            self.shelf_expanded = true;
             if self.peers.is_empty() && !self.discovering && self.service.discover() {
                 self.discovering = true;
             }
             if self.localsend.is_running() {
                 self.localsend.refresh();
             }
+            cx.notify();
         }
-        cx.notify();
+    }
+
+    /// Collapses the island from the staged-state "收起" button and restores
+    /// the initial empty state.
+    pub(crate) fn shelf_collapse(&mut self, cx: &mut Context<Self>) {
+        if self.shelf_placement_editing || self.shelf_sending() {
+            return;
+        }
+        self.dismiss_shelf(cx);
     }
 
     /// Opens the native file picker from the manual shelf; the pick result is
@@ -1726,7 +1868,7 @@ impl RootView {
         }
         if self.shelf_stage_paths_raw(&paths) {
             if !self.shelf_visible || !crate::tray::is_shelf_window_visible() {
-                self.show_shelf_at_anchor();
+                self.show_shelf_at_anchor(cx);
             }
             if self.peers.is_empty() && !self.discovering && self.service.discover() {
                 self.discovering = true;
@@ -1740,7 +1882,8 @@ impl RootView {
     /// Tracks an internal file drag over the shelf window; leaving an empty
     /// dragging shelf starts the short hide grace timer in the poll loop.
     pub(crate) fn set_shelf_drag_over(&mut self, over: bool, cx: &mut Context<Self>) {
-        if self.shelf_sending()
+        if self.shelf_placement_editing
+            || self.shelf_sending()
             || matches!(
                 self.shelf_outcome,
                 Some(crate::drop_shelf::ShelfOutcome::Done { .. })
@@ -1752,7 +1895,7 @@ impl RootView {
             self.shelf_drag_over = over;
             self.shelf_drag_lost_at = None;
             if over && !self.shelf_visible {
-                self.show_shelf_at_anchor();
+                self.show_shelf_at_anchor(cx);
             }
             cx.notify();
         }
@@ -1762,10 +1905,27 @@ impl RootView {
     /// dropped there, resize/re-anchor the window and apply auto-hide timers.
     fn tick_shelf(&mut self, cx: &mut Context<Self>) -> bool {
         let mut changed = false;
-        if crate::tray::tick_shelf_reveal() {
+        let reveal_finished = crate::tray::tick_shelf_reveal();
+        if self.shelf_placement_editing {
+            if reveal_finished {
+                // The first reveal parks off-screen to reset DirectComposition.
+                // Re-apply the saved spot before showing the editing preview.
+                self.show_shelf_at_anchor(cx);
+                changed = true;
+            }
+            changed |= crate::tray::advance_shelf_drag();
+            return changed;
+        }
+        if reveal_finished {
             // First reveal finished its accent reset off-screen: bring the
             // hidden shelf to its anchor and show the rebuilt surface.
-            self.show_shelf_at_anchor();
+            self.show_shelf_at_anchor(cx);
+            changed = true;
+        }
+        if crate::shelf_drag_out::take_completed() {
+            // Explorer (or another OLE target) accepted the staged files.
+            // Dismiss the island and restore its initial empty state.
+            self.dismiss_shelf(cx);
             changed = true;
         }
         if crate::tray::take_shelf_close_request() {
@@ -1785,7 +1945,8 @@ impl RootView {
         }
         if crate::tray::take_shelf_show_request() {
             self.shelf_clear_state();
-            self.show_shelf_at_anchor();
+            self.shelf_manual_open = true;
+            self.show_shelf_at_anchor(cx);
             if self.peers.is_empty() && !self.discovering && self.service.discover() {
                 self.discovering = true;
             }
@@ -1796,7 +1957,7 @@ impl RootView {
         let hot_active = crate::tray::drag_hot_active();
         if hot_active && !self.shelf_hot_was_active && !self.shelf_sending() {
             self.shelf_clear_state();
-            self.show_shelf_at_anchor();
+            self.show_shelf_at_anchor(cx);
             if self.peers.is_empty() && !self.discovering && self.service.discover() {
                 self.discovering = true;
             }
@@ -1807,7 +1968,7 @@ impl RootView {
             && self.shelf_stage_paths_raw(&paths)
         {
             if !crate::tray::is_shelf_window_visible() {
-                self.show_shelf_at_anchor();
+                self.show_shelf_at_anchor(cx);
             }
             if self.peers.is_empty() && !self.discovering && self.service.discover() {
                 self.discovering = true;
@@ -1828,16 +1989,16 @@ impl RootView {
                 crate::tray::activate_panel_window();
             }
         }
-        // A dragging shelf that lost its drag (no files staged) hides after a
-        // short grace period so the drop can land on the GPUI shelf window.
-        let draining = self.shelf_visible
-            && self.shelf_phase() == crate::drop_shelf::ShelfPhase::Dragging
-            && !hot_active
-            && !self.shelf_drag_over;
-        if draining {
+        // A shelf shown for a hover, but with nothing staged, is transient.
+        // Once the drag has left (or was cancelled), hide it after a short
+        // grace period. The phase is already `Idle` here, so the grace timer
+        // must not depend on it. Staged files, active sends and retryable
+        // failures stay visible for their own controls and timers.
+        let empty_after_drag = self.shelf_hover_is_transient(hot_active);
+        if empty_after_drag {
             let deadline = *self
                 .shelf_drag_lost_at
-                .get_or_insert_with(|| Instant::now() + Duration::from_millis(450));
+                .get_or_insert_with(|| Instant::now() + Duration::from_millis(120));
             if Instant::now() >= deadline {
                 self.shelf_drag_lost_at = None;
                 self.shelf_clear_state();
@@ -1876,8 +2037,9 @@ impl RootView {
         }
         if self.shelf_reposition_pending && self.shelf_visible {
             crate::tray::position_shelf_window(
-                self.settings.drop_shelf_position,
-                self.settings.effective_drop_shelf_offset(),
+                self.settings.drop_shelf_placement(),
+                self.shelf_expanded,
+                peers,
             );
             self.shelf_reposition_pending = false;
         }
@@ -1891,6 +2053,7 @@ impl RootView {
 
     /// Hides the quick-send shelf and clears its temporary state.
     pub(crate) fn dismiss_shelf(&mut self, cx: &mut Context<Self>) {
+        self.shelf_placement_editing = false;
         self.shelf_clear_state();
         crate::tray::hide_shelf_window();
         self.shelf_visible = false;
@@ -3542,19 +3705,9 @@ impl RootView {
         }
         if FILES_DONE.swap(false, std::sync::atomic::Ordering::SeqCst) {
             let picked = FILES_RESULT.lock().ok().and_then(|mut guard| guard.take());
-            if let Some(picked) = picked
-                && !picked.is_empty()
-            {
-                self.picked = picked;
-                self.log.push(LogEntry::info(format!(
-                    "已选择 {} 个文件，点击附近设备发送",
-                    self.picked.len()
-                )));
-                if self.shelf_visible && !self.shelf_sending() {
-                    let picked_for_shelf = self.picked.clone();
-                    let _ = self.shelf_stage_paths_raw(&picked_for_shelf);
-                }
-                changed = true;
+            match picked {
+                Some(picked) => changed |= self.accept_picked_files(picked),
+                None => self.pending_tray_target = None,
             }
         }
         if UPDATE_DONE.swap(false, std::sync::atomic::Ordering::SeqCst) {
@@ -4475,7 +4628,7 @@ impl RootView {
             }
             _ => {}
         }
-        self.show_shelf_at_anchor();
+        self.show_shelf_at_anchor(cx);
         cx.notify();
     }
 
@@ -6516,13 +6669,15 @@ impl RootView {
         self.scroll_page("camera-scroll", items, None, p, cx)
     }
 
-    /// Opens the native multi-file picker; the result lands in `picked` via
-    /// the poll loop.
-    fn pick_files(&mut self) {
-        if self.service.is_busy() || !SERVICE_ENABLED.load(Ordering::SeqCst) {
-            return;
+    /// Opens the native multi-file picker; the poll loop either sends the
+    /// result to a pending tray target or stages it in `picked`.
+    fn pick_files(&mut self) -> bool {
+        if self.service.is_busy()
+            || !SERVICE_ENABLED.load(Ordering::SeqCst)
+            || NATIVE_DIALOG_ACTIVE.swap(true, Ordering::SeqCst)
+        {
+            return false;
         }
-        NATIVE_DIALOG_ACTIVE.store(true, Ordering::SeqCst);
         std::thread::spawn(|| {
             let picked = crate::tray::pick_files("选择要发送的文件").unwrap_or_default();
             if let Ok(mut slot) = FILES_RESULT.lock() {
@@ -6531,6 +6686,33 @@ impl RootView {
             NATIVE_DIALOG_ACTIVE.store(false, Ordering::SeqCst);
             FILES_DONE.store(true, Ordering::SeqCst);
         });
+        true
+    }
+
+    /// Consumes a native picker result. A tray target takes the selection
+    /// straight to that peer (including LocalSend's pinned target); otherwise
+    /// the selection is staged as before. Returns whether visible state changed.
+    fn accept_picked_files(&mut self, picked: Vec<std::path::PathBuf>) -> bool {
+        if let Some(target) = self.pending_tray_target.take() {
+            if picked.is_empty() {
+                return false;
+            }
+            self.radar_drop_peer_detached(&target, &picked);
+            return true;
+        }
+        if picked.is_empty() {
+            return false;
+        }
+        self.picked = picked;
+        self.log.push(LogEntry::info(format!(
+            "已选择 {} 个文件，点击附近设备发送",
+            self.picked.len()
+        )));
+        if self.shelf_visible && !self.shelf_sending() {
+            let picked_for_shelf = self.picked.clone();
+            let _ = self.shelf_stage_paths_raw(&picked_for_shelf);
+        }
+        true
     }
 
     /// Opens the native multi-folder picker and recursively expands chosen folders.
@@ -6581,12 +6763,7 @@ impl RootView {
     ///
     /// Used by drag-and-drop: Explorer hands us paths and a target in one
     /// gesture, so there is no intermediate "picked" state to show.
-    fn send_files_now(
-        &mut self,
-        peer: Peer,
-        files: Vec<std::path::PathBuf>,
-        cx: &mut Context<Self>,
-    ) {
+    fn send_files_now(&mut self, peer: Peer, files: Vec<std::path::PathBuf>) {
         self.pending_send_name = files
             .first()
             .and_then(|path| path.file_name())
@@ -6598,7 +6775,6 @@ impl RootView {
             self.log
                 .push(LogEntry::info(format!("正在发送到 {}…", peer.name)));
         }
-        cx.notify();
     }
 
     /// Files or folders dropped on the send box: recursively expand folders,
@@ -6613,7 +6789,8 @@ impl RootView {
         let count = files.len();
         if self.peers.len() == 1 {
             let peer = self.peers[0].clone();
-            self.send_files_now(peer, files, cx);
+            self.send_files_now(peer, files);
+            cx.notify();
         } else {
             self.picked = files;
             self.push_log(LogEntry::info(format!(
@@ -7669,40 +7846,33 @@ impl RootView {
             this.open_inbox();
             cx.notify();
         });
-        let current_position = self.settings.drop_shelf_position;
-        let offset = self.settings.effective_drop_shelf_offset();
-        let position_buttons: Vec<gpui::AnyElement> = crate::settings::DropShelfPosition::ALL
-            .iter()
-            .map(|position| {
-                let position = *position;
-                let selected = position == current_position;
+        let placement_editing = self.shelf_placement_editing;
+        let placement_controls: Vec<gpui::AnyElement> = if placement_editing {
+            vec![
                 ui::button(
-                    SharedString::from(format!("shelf-pos-{}", position.key())),
-                    position.label(),
-                    if selected {
-                        ui::ButtonVariant::Accent
-                    } else {
-                        ui::ButtonVariant::Standard
-                    },
+                    "shelf-placement-cancel",
+                    "取消",
+                    ui::ButtonVariant::Standard,
                     p,
-                    cx.listener(move |this, _, _, cx| {
-                        this.settings.drop_shelf_position = position;
-                        this.settings.save();
-                        crate::tray::configure_hotzone(
-                            position,
-                            this.settings.effective_drop_shelf_offset(),
-                        );
-                        if crate::tray::is_shelf_window_visible() {
-                            crate::tray::position_shelf_window(
-                                position,
-                                this.settings.effective_drop_shelf_offset(),
-                            );
-                        }
-                        cx.notify();
-                    }),
-                )
-            })
-            .collect();
+                    cx.listener(|this, _, _, cx| this.cancel_shelf_placement_edit(cx)),
+                ),
+                ui::button(
+                    "shelf-placement-save",
+                    "保存",
+                    ui::ButtonVariant::Accent,
+                    p,
+                    cx.listener(|this, _, _, cx| this.save_shelf_placement_edit(cx)),
+                ),
+            ]
+        } else {
+            vec![ui::button(
+                "shelf-placement-edit",
+                "设置",
+                ui::ButtonVariant::Standard,
+                p,
+                cx.listener(|this, _, _, cx| this.begin_shelf_placement_editing(cx)),
+            )]
+        };
         vec![
             ui::section_header("接收与悬浮岛", []),
             ui::card(
@@ -7759,43 +7929,24 @@ impl RootView {
                     Self::settings_divider(p),
                     Self::settings_heading("悬浮岛位置"),
                     Self::settings_caption(
-                        "手动快传：托盘右键面板 →「手动快传」。拖入文件暂存后选择设备，发送进度与结果来自真实任务事件。",
+                        if placement_editing {
+                            "拖动悬浮岛调整位置，完成后点击「保存」；点击「取消」放弃本次调整。"
+                        } else {
+                            "点击右侧「设置」可移动悬浮岛。将文件拖到保存的位置时自动展开，离开自动隐藏。"
+                        },
                         p.text_secondary,
                     ),
                     div()
                         .flex()
                         .flex_row()
-                        .flex_wrap()
-                        .gap(px(6.))
-                        .children(position_buttons)
-                        .into_any_element(),
-                    div()
-                        .flex()
-                        .flex_row()
                         .items_center()
-                        .gap(px(8.))
-                        .child(ui::button(
-                            "shelf-offset-dec",
-                            "−10",
-                            ui::ButtonVariant::Standard,
-                            p,
-                            cx.listener(move |this, _, _, cx| this.step_shelf_offset(-10, cx)),
-                        ))
-                        .child(Self::settings_caption(
-                            &format!("底部抬升 {offset} DIP（仅左下 / 右下生效）"),
-                            p.text_secondary,
-                        ))
-                        .child(ui::button(
-                            "shelf-offset-inc",
-                            "+10",
-                            ui::ButtonVariant::Standard,
-                            p,
-                            cx.listener(move |this, _, _, cx| this.step_shelf_offset(10, cx)),
-                        ))
+                        .justify_end()
+                        .gap(px(12.))
+                        .children(placement_controls)
                         .into_any_element(),
                     Self::settings_divider(p),
                     Self::settings_caption(
-                        "将文件拖到上述位置附近的拖放热区时，悬浮岛会自动呼出并暂存；热区只覆盖所配置的角落/边缘区域，不是全局拖拽检测，也不使用全局钩子或高频轮询。未触发时仍可从托盘右键面板的「手动快传」打开。",
+                        "只有把文件拖到保存的位置时悬浮岛才会展开；真正放下文件后保持显示，供你选择设备或发送，发送结束自动收起。未拖到该位置时悬浮岛保持隐藏。",
                         p.muted(),
                     ),
                 ],
@@ -10572,20 +10723,15 @@ mod headless {
             track_right_edge(&mut panel, track, "card-protocol");
         }
 
-        // 接收与悬浮岛: five shelf positions and bottom lift controls.
+        // 接收与悬浮岛: position editing replaces the old manual controls.
         panel.click("settings-tab-receive");
         for key in ["card-inbox", "card-receive-policy"] {
             card_bounds(&mut panel, key);
         }
-        for position in crate::settings::DropShelfPosition::ALL {
-            let key = format!("shelf-pos-{}", position.key());
-            assert!(panel.find(Box::leak(key.into_boxed_str())).is_some());
-        }
+        assert!(panel.find("shelf-placement-edit").is_some());
+        assert!(panel.find("shelf-pos-top-left").is_none());
+        assert!(panel.find("shelf-offset-inc").is_none());
         assert!(panel.find("drop-shelf-track").is_none());
-        panel.click("shelf-offset-inc");
-        assert_eq!(panel.read(|view| view.settings.drop_shelf_offset), 22);
-        panel.click("shelf-offset-dec");
-        assert_eq!(panel.read(|view| view.settings.drop_shelf_offset), 12);
 
         // 关于 and 账号.
         panel.click("settings-tab-about");
@@ -10964,6 +11110,88 @@ mod headless {
     }
 
     #[test]
+    fn tray_file_pick_sends_directly_and_cancel_clears_the_target() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        let dir = std::env::temp_dir()
+            .join("mcl-headless-tests")
+            .join("tray-target");
+        std::fs::create_dir_all(&dir).unwrap();
+        let picked_file = dir.join("tray-send.txt");
+        std::fs::write(&picked_file, b"hello").unwrap();
+        let already_staged = dir.join("staged.txt");
+        let local = local_send_peer();
+        let local_id = local.id();
+        panel.with(|view, _| {
+            view.peers = vec![peer("28DD5FF0", "Xiaomi 16", "192.168.1.2", true)];
+            view.localsend.peers.push(local);
+            view.picked = vec![already_staged.clone()];
+            view.pending_tray_target = Some("mi:28DD5FF0".into());
+        });
+
+        // Accepting sends straight to the device picked on the tray radar and
+        // leaves whatever the main window had already staged untouched.
+        panel.with(|view, _| {
+            assert!(view.accept_picked_files(vec![picked_file.clone()]));
+            assert_eq!(view.pending_send_name, "tray-send.txt");
+            assert_eq!(view.picked, vec![already_staged]);
+            assert!(view.pending_tray_target.is_none());
+            let banner = view.banner.as_ref().map(|b| b.message.clone());
+            assert!(
+                banner
+                    .as_deref()
+                    .is_some_and(|m| m.contains("Xiaomi 16") && m.contains('1')),
+                "{banner:?}"
+            );
+        });
+
+        // Cancelling must forget the tray target; the next, normally staged
+        // selection may not be sent to the old device.
+        panel.with(|view, _| {
+            view.banner = None;
+            view.pending_send_name.clear();
+            view.pending_tray_target = Some("mi:28DD5FF0".into());
+        });
+        panel.with(|view, _| {
+            assert!(!view.accept_picked_files(Vec::new()));
+            assert!(view.pending_tray_target.is_none());
+            assert!(view.accept_picked_files(vec![picked_file.clone()]));
+            assert_eq!(view.picked, vec![picked_file.clone()]);
+            assert!(view.pending_send_name.is_empty());
+            assert!(view.banner.is_none());
+        });
+
+        // A LocalSend peer keeps its pinned target on the same code path.
+        panel.with(|view, _| {
+            view.picked.clear();
+            view.pending_tray_target = Some(local_id);
+            assert!(view.accept_picked_files(vec![picked_file.clone()]));
+            let banner = view.banner.as_ref().map(|b| b.message.clone());
+            assert!(
+                banner
+                    .as_deref()
+                    .is_some_and(|m| m.contains("LocalSend 协议未启用")),
+                "{banner:?}"
+            );
+            assert!(view.picked.is_empty());
+        });
+
+        // A stale device id is rejected before any picker could open.
+        panel.with(|view, cx| {
+            view.banner = None;
+            view.pending_tray_target = None;
+            view.tray_send_files_to("mi:gone".into(), cx);
+            assert!(view.pending_tray_target.is_none());
+            let banner = view.banner.as_ref().map(|b| b.message.clone());
+            assert!(
+                banner
+                    .as_deref()
+                    .is_some_and(|m| m.contains("目标设备已离线")),
+                "{banner:?}"
+            );
+        });
+    }
+
+    #[test]
     fn every_refresh_entry_broadcasts_both_protocols() {
         let mut panel = Panel::new(gpui::WindowAppearance::Light);
         let hint = "请先启动小米接收服务或 LocalSend 协议";
@@ -11214,8 +11442,8 @@ mod headless {
             view.shelf_toggle_choose(cx);
             assert!(view.shelf_expanded());
             view.shelf_toggle_choose(cx);
-            assert!(!view.shelf_expanded());
-            view.dismiss_shelf(cx);
+            assert!(view.shelf_expanded(), "choose stays an expand action");
+            view.shelf_collapse(cx);
             assert_eq!(view.shelf_files_len(), 0);
             assert_eq!(view.shelf_phase(), crate::drop_shelf::ShelfPhase::Idle);
         });
@@ -11254,6 +11482,40 @@ mod headless {
             assert_eq!(view.shelf_phase(), crate::drop_shelf::ShelfPhase::Staged);
         });
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn empty_shelf_preview_is_transient_only_after_the_drag_leaves() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Dark);
+        panel.with(|view, _cx| {
+            view.shelf_visible = true;
+            assert!(
+                !view.shelf_hover_is_transient(true),
+                "the preview stays visible while the drag is over it"
+            );
+            assert!(
+                view.shelf_hover_is_transient(false),
+                "an empty preview hides once the drag has left"
+            );
+
+            view.shelf_drag_over = true;
+            assert!(!view.shelf_hover_is_transient(false));
+            view.shelf_drag_over = false;
+
+            view.shelf_files
+                .push(std::path::PathBuf::from("C:/tmp/staged.txt"));
+            assert!(!view.shelf_hover_is_transient(false));
+            view.shelf_files.clear();
+
+            view.shelf_local_task = Some("ls-shelf-test".to_owned());
+            assert!(!view.shelf_hover_is_transient(false));
+            view.shelf_local_task = None;
+
+            view.shelf_outcome = Some(crate::drop_shelf::ShelfOutcome::Failed(
+                "连接超时".to_owned(),
+            ));
+            assert!(!view.shelf_hover_is_transient(false));
+        });
     }
 
     #[test]

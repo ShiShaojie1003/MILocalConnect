@@ -38,7 +38,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, Ref, w};
 
-use crate::settings::{DropShelfPosition, default_drop_shelf_offset};
+use crate::settings::{DropShelfPlacement, DropShelfPosition, default_drop_shelf_offset};
 
 /// Hot-zone design width in DIPs.
 pub(crate) const HOT_W_DIPS: f32 = 72.0;
@@ -51,7 +51,10 @@ static HOT_ACTIVE: AtomicBool = AtomicBool::new(false);
 static HOT_DROP: Mutex<Option<Vec<PathBuf>>> = Mutex::new(None);
 static HOT_HWND: AtomicIsize = AtomicIsize::new(0);
 static SHELF_VISIBLE: AtomicBool = AtomicBool::new(false);
-static CONFIG: Mutex<(DropShelfPosition, u16)> = Mutex::new((DropShelfPosition::BottomRight, 12));
+static CONFIG: Mutex<DropShelfPlacement> = Mutex::new(DropShelfPlacement::Preset {
+    position: DropShelfPosition::BottomRight,
+    offset: default_drop_shelf_offset(),
+});
 
 /// Whether a file drag is currently over the hidden hot-zone window.
 pub(crate) fn active() -> bool {
@@ -86,10 +89,10 @@ pub(crate) fn clear_for_test() {
     }
 }
 
-/// Updates the persisted anchor so the hot zone follows the shelf position.
-pub(crate) fn configure(position: DropShelfPosition, offset_dips: u16) {
+/// Updates the persisted placement so the hot zone follows the shelf.
+pub(crate) fn configure(placement: DropShelfPlacement) {
     if let Ok(mut config) = CONFIG.lock() {
-        *config = (position, offset_dips);
+        *config = placement;
     }
     crate::tray::refresh_hotzone();
 }
@@ -171,28 +174,52 @@ pub(crate) fn reposition() {
         return;
     }
     let hwnd = HWND(raw as *mut core::ffi::c_void);
-    let (position, offset_dips) = CONFIG
+    let placement = CONFIG
         .lock()
         .map(|config| *config)
-        .unwrap_or((DropShelfPosition::BottomRight, default_drop_shelf_offset()));
-    unsafe {
+        .unwrap_or(DropShelfPlacement::Preset {
+            position: DropShelfPosition::BottomRight,
+            offset: default_drop_shelf_offset(),
+        });
+    let rect = crate::tray::shelf_hot_rect(placement).unwrap_or_else(|| unsafe {
         let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
         let mut info = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
-            return;
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            let area = info.rcWork;
+            let dpi = GetDpiForSystem() as f32;
+            let scale = if dpi > 0.0 { dpi / 96.0 } else { 1.0 };
+            let (content_w, content_h) = crate::drop_shelf::shelf_window_size(false, 0);
+            let (x, y, width, height) = crate::tray::positioned_shelf_rect(
+                (area.left, area.top, area.right, area.bottom),
+                scale,
+                0,
+                0,
+                content_w,
+                content_h,
+                placement,
+            );
+            let capsule_w =
+                ((crate::drop_shelf::SHELF_W * scale).round().max(1.0) as i32).min(width);
+            let capsule_h =
+                ((crate::drop_shelf::SHELF_H * scale).round().max(1.0) as i32).min(height);
+            (
+                x + (width - capsule_w) / 2,
+                y + (height - capsule_h) / 2,
+                capsule_w,
+                capsule_h,
+            )
+        } else {
+            (0, 0, 0, 0)
         }
-        let area = info.rcWork;
-        let dpi = GetDpiForSystem() as f32;
-        let scale = if dpi > 0.0 { dpi / 96.0 } else { 1.0 };
-        let (x, y, w, h) = hot_rect(
-            (area.left, area.top, area.right, area.bottom),
-            scale,
-            position,
-            offset_dips,
-        );
+    });
+    if rect.2 <= 0 || rect.3 <= 0 {
+        return;
+    }
+    let (x, y, w, h) = rect;
+    unsafe {
         let after = if SHELF_VISIBLE.load(Ordering::SeqCst) {
             HWND_NOTOPMOST
         } else {
@@ -341,8 +368,7 @@ const HOTZONE_CLASS: PCWSTR = w!("MclDragHotZone");
 const HOTZONE_TITLE: PCWSTR = w!("MCL Drag Hotzone");
 
 /// Creates the hot-zone window on the current (tray) thread. Returns `None`
-/// when window creation or OLE drag-drop registration fails; the app then
-/// simply keeps the tray "手动快传" fallback.
+/// when window creation or OLE drag-drop registration fails.
 pub(crate) fn create() -> Option<HotZone> {
     unsafe {
         let com_ready = OleInitialize(None).is_ok();

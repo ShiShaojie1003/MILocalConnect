@@ -16,7 +16,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.1.2"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/ShiShaojie1003/MILocalConnect"

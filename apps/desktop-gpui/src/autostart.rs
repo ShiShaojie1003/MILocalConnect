@@ -21,6 +21,20 @@ fn value_name() -> HSTRING {
     HSTRING::from(mc_daemon::AUTOSTART_VALUE)
 }
 
+/// Command-line marker written into the Run entry by `set_launch_at_login`.
+///
+/// A login launch should stay in the notification area. A manual double-click
+/// has no such marker and must present a window even when auto-start happens
+/// to be enabled. Do not infer that from the Run key alone: an existing entry
+/// (or a stale empty value) says nothing about who started this process.
+pub const AUTOSTART_ARG: &str = "--autostart";
+
+/// Whether this process was started by our login Run entry.
+#[must_use]
+pub fn is_autostart_launch() -> bool {
+    std::env::args().any(|arg| arg == AUTOSTART_ARG)
+}
+
 /// Opens the Run key with `access`, closing it again after `body` runs.
 fn with_run_key<T>(
     access: windows::Win32::System::Registry::REG_SAM_FLAGS,
@@ -55,7 +69,7 @@ pub fn is_enabled() -> bool {
 pub fn set_launch_at_login(enabled: bool) -> Result<(), String> {
     let status = if enabled {
         let exe = std::env::current_exe().map_err(|error| format!("无法确定程序路径：{error}"))?;
-        let command = format!("\"{}\"", exe.to_string_lossy());
+        let command = format!("\"{}\" {AUTOSTART_ARG}", exe.to_string_lossy());
         let mut data: Vec<u8> = command.encode_utf16().flat_map(u16::to_le_bytes).collect();
         data.extend_from_slice(&[0, 0]);
         with_run_key(KEY_SET_VALUE, |key| unsafe {

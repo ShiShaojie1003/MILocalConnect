@@ -124,7 +124,7 @@
 | --- | --- | --- |
 | Windows 11 | x86_64 | `MILocalConnect-<version>-windows-x86_64.zip` |
 
-Release 同时提供 `SHA256SUMS.txt`，用于校验压缩包。当前版本为 **v1.0.0**，发布说明见 [CHANGELOG.md](CHANGELOG.md)。
+Release 同时提供 `SHA256SUMS.txt`，用于校验压缩包。当前版本为 **v1.1.2**，发布说明见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 平台与构建
 

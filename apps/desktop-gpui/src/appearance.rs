@@ -9,10 +9,10 @@ use std::mem::size_of;
 
 use windows::Win32::Foundation::{ERROR_SUCCESS, HWND};
 use windows::Win32::Graphics::Dwm::{
-    DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE, DWMSBT_MAINWINDOW,
-    DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_SYSTEMBACKDROP_TYPE,
-    DWMWA_TEXT_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DwmIsCompositionEnabled,
-    DwmSetWindowAttribute,
+    DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE, DWMNCRENDERINGPOLICY, DWMNCRP_DISABLED,
+    DWMSBT_MAINWINDOW, DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
+    DWMWA_NCRENDERING_POLICY, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TEXT_COLOR,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DwmIsCompositionEnabled, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWFRAME,
@@ -251,6 +251,31 @@ pub fn set_window_corner(hwnd: HWND, round: bool) -> bool {
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
             std::ptr::from_ref(&preference).cast(),
+            size,
+        )
+    }
+    .is_ok()
+}
+
+/// Turns off DWM's non-client rendering for a borderless DirectComposition
+/// popup while leaving its client surface (and client-drawn shadows) intact.
+///
+/// `DWMWA_BORDER_COLOR` alone is not enough on Windows 11: DWM can still draw
+/// a thin accent line and a rectangular frame shadow in the invisible padding
+/// of a transparent popup. Disabling non-client rendering removes those
+/// artifacts, so only the rounded island and the shadow painted by GPUI are
+/// visible. Returns `true` when DWM accepted the policy.
+pub fn disable_non_client_rendering(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let policy = DWMNCRENDERINGPOLICY(DWMNCRP_DISABLED.0);
+    let size = u32::try_from(size_of::<DWMNCRENDERINGPOLICY>()).unwrap_or(0);
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_NCRENDERING_POLICY,
+            std::ptr::from_ref(&policy).cast(),
             size,
         )
     }

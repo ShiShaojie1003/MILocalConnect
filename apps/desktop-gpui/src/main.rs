@@ -24,7 +24,9 @@ mod mirror;
 mod screenshot;
 mod service;
 mod settings;
+mod shelf_drag_out;
 mod tray;
+mod tray_menu;
 mod tray_panel;
 mod trust;
 mod ui;
@@ -34,7 +36,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use app::RootView;
 use gpui::{
-    App, AppContext, Bounds, SharedString, TitlebarOptions, WindowBackgroundAppearance,
+    App, AppContext, Bounds, Entity, SharedString, TitlebarOptions, WindowBackgroundAppearance,
     WindowBounds, WindowKind, WindowOptions, point, px, size,
 };
 
@@ -171,89 +173,152 @@ thread_local! {
 enum FlyoutState {
     Closed,
     Opening,
-    Open(gpui::WindowHandle<tray_panel::TrayPanelView>),
+    Open {
+        handle: gpui::WindowHandle<tray_panel::TrayPanelView>,
+        kind: tray::TrayFlyoutKind,
+    },
 }
 
 /// Reconcile on the GPUI thread, outside the RootView update that requested it.
 pub(crate) fn reconcile_flyout(cx: &mut App) {
     let desired = tray::flyout_requested();
+    let kind = tray::flyout_kind();
     let state =
         FLYOUT.with(|state| std::mem::replace(&mut *state.borrow_mut(), FlyoutState::Closed));
     match (desired, state) {
-        (false, FlyoutState::Open(handle)) => {
+        (false, FlyoutState::Open { handle, .. }) => {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+        // Both tray surfaces are painted by the same window entity. Switching
+        // only repositions/resizes that window to the new surface and notifies
+        // GPUI to render the other view in place.
+        (
+            true,
+            FlyoutState::Open {
+                handle,
+                kind: shown_kind,
+            },
+        ) if shown_kind == kind => {
+            FLYOUT.with(|state| {
+                *state.borrow_mut() = FlyoutState::Open { handle, kind };
+            });
+        }
+        (true, FlyoutState::Open { handle, kind: _ }) => {
+            let revision = tray::flyout_revision();
+            let shown = show_tray_flyout();
+            if shown {
+                let (width, height) = tray::flyout_size(kind);
+                let _ = handle.update(cx, |_, window, cx| {
+                    // Native positioning alone does not guarantee that GPUI
+                    // lays the newly selected surface out for the new bounds
+                    // before its next paint. Resize the GPUI window in step
+                    // with the native window, then repaint the other view.
+                    window.resize(size(px(width), px(height)));
+                    cx.notify();
+                });
+                FLYOUT.with(|state| {
+                    *state.borrow_mut() = FlyoutState::Open { handle, kind };
+                });
+            } else {
+                eprintln!("<- 无法切换托盘面板");
+                tray::dismiss_flyout_revision(revision);
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            }
         }
         (true, FlyoutState::Closed) => {
             FLYOUT.with(|state| *state.borrow_mut() = FlyoutState::Opening);
             let revision = tray::flyout_revision();
-            let flyout_height = f32::from(settings::Settings::load().effective_tray_panel_height());
+            let (flyout_width, flyout_height) = tray::flyout_size(kind);
             let bounds = Bounds::new(
                 point(px(200.0), px(12.0)),
-                size(px(tray::FLYOUT_W), px(flyout_height)),
+                size(px(flyout_width), px(flyout_height)),
             );
-            let opening = cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    is_resizable: false,
-                    is_minimizable: false,
-                    focus: false,
-                    show: false,
-                    kind: WindowKind::PopUp,
-                    window_background: WindowBackgroundAppearance::Opaque,
-                    titlebar: Some(TitlebarOptions {
-                        title: Some(SharedString::from("MILocalConnect 托盘面板")),
-                        // A transparent titlebar hides the frame through
-                        // WM_NCCALCSIZE so the flyout has no system caption
-                        // strip above its own header.
-                        appears_transparent: true,
-                        ..Default::default()
-                    }),
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                is_resizable: false,
+                is_minimizable: false,
+                focus: false,
+                show: false,
+                kind: WindowKind::PopUp,
+                // The flyout paints its own large-radius rounded surface;
+                // transparent composition keeps the square window corners clear.
+                window_background: WindowBackgroundAppearance::Transparent,
+                titlebar: Some(TitlebarOptions {
+                    title: Some(SharedString::from("MILocalConnect 托盘面板")),
+                    // A transparent titlebar hides the frame through
+                    // WM_NCCALCSIZE so the flyout has no system caption
+                    // strip above its own header.
+                    appears_transparent: true,
                     ..Default::default()
-                },
-                |window, cx| {
-                    if let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window)
-                        && let raw_window_handle::RawWindowHandle::Win32(raw) = handle.as_raw()
-                    {
-                        let hwnd = windows::Win32::Foundation::HWND(
-                            raw.hwnd.get() as *mut core::ffi::c_void
-                        );
-                        // Square window corners so the rectangular flyout has
-                        // no Win11 rounded mask cutting its corners.
-                        let _ = appearance::set_window_corner(hwnd, false);
-                    }
-                    let root = PANEL_HANDLE
-                        .get()
-                        .expect("main panel handle initialized")
-                        .entity(cx)
-                        .expect("main panel entity is alive");
-                    cx.new(|cx| tray_panel::TrayPanelView::new(root, window, cx))
-                },
-            );
-            cx.spawn(async move |cx| match opening.await {
-                Ok(handle) => {
-                    FLYOUT.with(|state| *state.borrow_mut() = FlyoutState::Open(handle));
-                    let revision = tray::flyout_revision();
-                    let shown = if crate::screenshot::is_active() {
-                        tray::show_flyout_window_for_screenshot()
-                    } else {
-                        tray::show_flyout_window()
-                    };
-                    if revision & 1 != 0 && !shown {
-                        eprintln!("<- 无法显示或激活托盘面板");
-                        tray::dismiss_flyout_revision(revision);
-                    }
-                    cx.update(reconcile_flyout);
-                }
-                Err(error) => {
-                    eprintln!("<- 无法创建托盘面板：{error}");
-                    FLYOUT.with(|state| *state.borrow_mut() = FlyoutState::Closed);
-                    tray::dismiss_flyout_revision(revision);
-                    cx.update(reconcile_flyout);
-                }
+                }),
+                ..Default::default()
+            };
+            let opening = cx.open_window(options, |window, cx| {
+                prepare_tray_window(window);
+                let root = resident_root(cx);
+                cx.new(|cx| tray_panel::TrayPanelView::new(root, window, cx))
+            });
+            cx.spawn(async move |cx| {
+                let opening = opening.await.map_err(|e| e.to_string());
+                finish_tray_opening(cx, opening, revision, kind);
             })
             .detach();
         }
         (_, state) => FLYOUT.with(|slot| *slot.borrow_mut() = state),
+    }
+}
+
+fn show_tray_flyout() -> bool {
+    if crate::screenshot::is_active() {
+        tray::show_flyout_window_for_screenshot()
+    } else {
+        tray::show_flyout_window()
+    }
+}
+
+fn resident_root(cx: &mut App) -> Entity<app::RootView> {
+    PANEL_HANDLE
+        .get()
+        .expect("main panel handle initialized")
+        .entity(cx)
+        .expect("main panel entity is alive")
+}
+
+fn prepare_tray_window(window: &mut gpui::Window) {
+    if let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window)
+        && let raw_window_handle::RawWindowHandle::Win32(raw) = handle.as_raw()
+    {
+        let hwnd = windows::Win32::Foundation::HWND(raw.hwnd.get() as *mut core::ffi::c_void);
+        // Keep Windows from superimposing a system corner mask over the
+        // flyout's own rounded surface (which has a different radius).
+        let _ = appearance::set_window_corner(hwnd, false);
+    }
+}
+
+fn finish_tray_opening(
+    cx: &mut gpui::AsyncApp,
+    opening: Result<gpui::WindowHandle<tray_panel::TrayPanelView>, String>,
+    revision: u64,
+    kind: tray::TrayFlyoutKind,
+) {
+    match opening {
+        Ok(handle) => {
+            FLYOUT.with(|state| {
+                *state.borrow_mut() = FlyoutState::Open { handle, kind };
+            });
+            let shown = show_tray_flyout();
+            if revision & 1 != 0 && !shown {
+                eprintln!("<- 无法显示或激活托盘面板");
+                tray::dismiss_flyout_revision(revision);
+            }
+            cx.update(reconcile_flyout);
+        }
+        Err(error) => {
+            eprintln!("<- 无法创建托盘面板：{error}");
+            FLYOUT.with(|state| *state.borrow_mut() = FlyoutState::Closed);
+            tray::dismiss_flyout_revision(revision);
+            cx.update(reconcile_flyout);
+        }
     }
 }
 
@@ -295,6 +360,14 @@ fn main() {
     gpui_platform::application()
         .with_assets(Icons)
         .run(|cx: &mut App| {
+            let shelf_placement = if screenshot::is_active() {
+                settings::DropShelfPlacement::Preset {
+                    position: settings::DropShelfPosition::default(),
+                    offset: settings::default_drop_shelf_offset(),
+                }
+            } else {
+                settings::Settings::load().drop_shelf_placement()
+            };
             // Create the full workspace within the current desktop work area.
             let (panel_x, panel_y) = (120.0, 120.0);
             let bounds = Bounds::new(
@@ -364,14 +437,12 @@ fn main() {
                 let _ = PANEL_HANDLE.set(panel);
 
                 if let Ok(root) = panel.entity(cx) {
-                    let (shelf_x, shelf_y) = tray::shelf_origin_dips(
-                        settings::DropShelfPosition::default(),
-                        settings::default_drop_shelf_offset(),
-                    )
-                    .unwrap_or((200.0, 12.0));
+                    let (shelf_x, shelf_y) =
+                        tray::shelf_origin_dips(shelf_placement).unwrap_or((200.0, 12.0));
+                    let (shelf_w, shelf_h) = drop_shelf::shelf_window_size(false, 0);
                     let bounds = Bounds::new(
                         point(px(shelf_x), px(shelf_y)),
-                        size(px(drop_shelf::SHELF_W), px(drop_shelf::SHELF_H)),
+                        size(px(shelf_w), px(shelf_h)),
                     );
                     let shelf = cx
                         .open_window(
@@ -382,15 +453,32 @@ fn main() {
                                 focus: false,
                                 show: false,
                                 kind: WindowKind::PopUp,
+                                // Transparent keeps the window rectangular client area
+                                // invisible around the rounded island and its shadow.
+                                // A DWM accent installed by GPUI is cleared before the
+                                // island is revealed (see tray::show_shelf_window).
                                 window_background: WindowBackgroundAppearance::Transparent,
                                 titlebar: Some(TitlebarOptions {
                                     title: Some(SharedString::from(tray::SHELF_TITLE)),
+                                    // Keep the native title for discovery while
+                                    // making its caption surface transparent.
                                     appears_transparent: true,
                                     ..Default::default()
                                 }),
                                 ..Default::default()
                             },
                             move |window, cx| {
+                                if let Ok(handle) =
+                                    raw_window_handle::HasWindowHandle::window_handle(window)
+                                    && let raw_window_handle::RawWindowHandle::Win32(raw) =
+                                        handle.as_raw()
+                                {
+                                    let hwnd = windows::Win32::Foundation::HWND(
+                                        raw.hwnd.get() as *mut core::ffi::c_void
+                                    );
+                                    let _ = appearance::set_window_corner(hwnd, false);
+                                    let _ = appearance::disable_non_client_rendering(hwnd);
+                                }
                                 cx.new(|cx| drop_shelf::DropShelfView::new(root, window, cx))
                             },
                         )
@@ -412,6 +500,15 @@ fn main() {
                 }
                 if let Err(error) = tray::start() {
                     eprintln!("<- 托盘图标不可用：{error}");
+                }
+                // A manual launch should present the panel immediately. A
+                // login auto-start keeps the app quiet in the notification
+                // area until the user opens it from the tray. Identify a
+                // login launch by the marker we put in the Run command: the
+                // mere presence of a Run value does not tell us how this
+                // process was started.
+                if !crate::autostart::is_autostart_launch() {
+                    tray::show_panel();
                 }
                 // The panel and drop shelf start hidden. Once startup has
                 // settled, page out their working set like the panel-close

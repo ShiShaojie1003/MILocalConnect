@@ -21,6 +21,41 @@ pub enum DropShelfPosition {
     BottomRight,
 }
 
+/// Effective placement of the quick-send island.
+///
+/// Older settings only knew a handful of fixed anchors. A position saved from
+/// Settings is expressed as a fraction of the primary work area so the island
+/// stays at the same relative spot when the monitor's resolution or DPI
+/// changes. Fixed presets remain the fallback for legacy settings files.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DropShelfPlacement {
+    /// Legacy edge/corner anchor with its bottom lift offset.
+    Preset {
+        /// Selected edge/corner.
+        position: DropShelfPosition,
+        /// Bottom lift in DIPs.
+        offset: u16,
+    },
+    /// Top-left of the shelf window, normalized within the work area.
+    Normalized {
+        /// Horizontal fraction in `0.0..=1.0`.
+        x: f32,
+        /// Vertical fraction in `0.0..=1.0`.
+        y: f32,
+    },
+}
+
+impl DropShelfPlacement {
+    /// Whether the island opens its device picker upward.
+    #[must_use]
+    pub fn is_bottom(self) -> bool {
+        match self {
+            Self::Preset { position, .. } => position.is_bottom(),
+            Self::Normalized { y, .. } => y >= 0.5,
+        }
+    }
+}
+
 impl DropShelfPosition {
     /// All choices in Settings navigation order.
     pub const ALL: [Self; 5] = [
@@ -130,6 +165,13 @@ pub struct Settings {
     /// Extra lift from the bottom work-area edge in DIPs for bottom anchors.
     #[serde(default = "default_drop_shelf_offset")]
     pub drop_shelf_offset: u16,
+    /// Horizontal fraction of the work area saved from Settings. Both
+    /// coordinates must be present to override the legacy preset below.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drop_shelf_x: Option<f32>,
+    /// Vertical fraction of the work area saved from Settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drop_shelf_y: Option<f32>,
     /// Whether clicking outside the main panel dismisses it like a Win11
     /// flyout. Disable this to keep the panel open while working in other apps.
     #[serde(default = "default_true")]
@@ -224,6 +266,8 @@ impl Default for Settings {
             drop_shelf_enabled: false,
             drop_shelf_position: DropShelfPosition::default(),
             drop_shelf_offset: default_drop_shelf_offset(),
+            drop_shelf_x: None,
+            drop_shelf_y: None,
             hide_panel_on_blur: true,
             sidebar_width: default_sidebar_width(),
             sidebar_collapsed: false,
@@ -318,6 +362,30 @@ impl Settings {
     pub fn effective_drop_shelf_offset(&self) -> u16 {
         self.drop_shelf_offset
             .clamp(MIN_DROP_SHELF_OFFSET, MAX_DROP_SHELF_OFFSET)
+    }
+
+    /// Effective island placement: a position saved from Settings wins over
+    /// the legacy preset. Missing or non-finite coordinates fall back cleanly.
+    #[must_use]
+    pub fn drop_shelf_placement(&self) -> DropShelfPlacement {
+        match (self.drop_shelf_x, self.drop_shelf_y) {
+            (Some(x), Some(y)) if x.is_finite() && y.is_finite() => {
+                DropShelfPlacement::Normalized {
+                    x: x.clamp(0.0, 1.0),
+                    y: y.clamp(0.0, 1.0),
+                }
+            }
+            _ => DropShelfPlacement::Preset {
+                position: self.drop_shelf_position,
+                offset: self.effective_drop_shelf_offset(),
+            },
+        }
+    }
+
+    /// Remembers a dragged island position as fractions of its work area.
+    pub fn set_drop_shelf_placement(&mut self, x: f32, y: f32) {
+        self.drop_shelf_x = Some(x.clamp(0.0, 1.0));
+        self.drop_shelf_y = Some(y.clamp(0.0, 1.0));
     }
 
     /// Tray flyout height constrained to the supported layout range.
@@ -493,6 +561,46 @@ mod tests {
         assert!(DropShelfPosition::BottomLeft.is_bottom());
         assert!(!DropShelfPosition::TopLeft.is_bottom());
         assert!(DropShelfPosition::TopRight.is_right());
+    }
+
+    #[test]
+    fn saved_drop_shelf_position_overrides_legacy_preset_and_survives_round_trip() {
+        let mut settings = Settings::default();
+        assert_eq!(
+            settings.drop_shelf_placement(),
+            DropShelfPlacement::Preset {
+                position: DropShelfPosition::BottomRight,
+                offset: 12,
+            }
+        );
+        settings.drop_shelf_position = DropShelfPosition::TopLeft;
+        settings.set_drop_shelf_placement(0.25, 0.75);
+        assert!(settings.drop_shelf_placement().is_bottom());
+        assert_eq!(
+            settings.drop_shelf_placement(),
+            DropShelfPlacement::Normalized { x: 0.25, y: 0.75 }
+        );
+        let restored: Settings =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(
+            restored.drop_shelf_placement(),
+            DropShelfPlacement::Normalized { x: 0.25, y: 0.75 }
+        );
+        // One missing coordinate cannot place the island and uses the preset.
+        let partial: Settings =
+            serde_json::from_str(r#"{"drop_shelf_x":0.4,"drop_shelf_position":"top-right"}"#)
+                .unwrap();
+        assert_eq!(
+            partial.drop_shelf_placement(),
+            DropShelfPlacement::Preset {
+                position: DropShelfPosition::TopRight,
+                offset: 12,
+            }
+        );
+        assert_eq!(
+            DropShelfPlacement::Normalized { x: 0.4, y: 0.9 }.is_bottom(),
+            true
+        );
     }
 
     #[test]

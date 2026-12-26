@@ -115,8 +115,8 @@ const PAGE_SHOTS: [PageShot; 13] = [
 /// real size before the collapsed capsule is staged.
 const SHELF_SHOTS: [(&str, u8, f32, f32); 3] = [
     ("shelf-picker", 2, 400.0, 322.0),
-    ("shelf", 1, 400.0, 76.0),
-    ("shelf-sending", 3, 400.0, 76.0),
+    ("shelf", 1, 400.0, 88.0),
+    ("shelf-sending", 3, 400.0, 88.0),
 ];
 
 /// Marks this process as a screenshot pass so placement helpers park the

@@ -4,29 +4,39 @@
 //!
 //! Visible states: dragging, staged, sending, done, failed. Idle is hidden;
 //! the device picker is the expanded sub-state of staged. Layout follows the
-//! reference capsule: 28px radius, 400px design width, soft shadow, a circular
-//! blue send tile, action button and close, with the device list expanding
-//! upward for bottom anchors and downward for top anchors.
+//! reference capsule, scaled to 60%: a circular blue send tile and action
+//! button, with the device list expanding upward for bottom anchors and
+//! downward for top anchors. There is no close affordance or visible outline;
+//! the transparent window's padding keeps the soft shadow from being clipped.
 
 use gpui::{
     App, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::app::RootView;
 use crate::service::Discovered;
 use crate::ui::{self, argb};
 
-/// Shelf design width in DIPs.
-pub const SHELF_W: f32 = 400.0;
-/// Capsule height in DIPs (the initial hidden window size).
-pub const SHELF_H: f32 = 76.0;
+/// Visual scale applied to every dimension of the original 400×88 design.
+pub const SHELF_SCALE: f32 = 0.6;
+/// Visual capsule width in DIPs.
+pub const SHELF_W: f32 = 400.0 * SHELF_SCALE;
+/// Visual capsule height in DIPs.
+pub const SHELF_H: f32 = 88.0 * SHELF_SCALE;
+/// Transparent breathing room around the island for its soft shadow. Window
+/// rectangles include this on every side, while the painted capsule does not.
+pub const SHELF_SHADOW_PAD: f32 = 18.0;
 /// Horizontal capsule padding.
-const CAPSULE_PAD_X: f32 = 14.0;
+const CAPSULE_PAD_X: f32 = 14.0 * SHELF_SCALE;
+#[allow(clippy::cast_precision_loss)]
+fn design(value: f32) -> f32 {
+    value * SHELF_SCALE
+}
 /// Maximum number of device rows shown before the list scrolls.
 const MAX_ROWS: usize = 4;
 /// Height of one device row in the expanded picker.
-const ROW_H: f32 = 52.0;
+const ROW_H: f32 = 52.0 * SHELF_SCALE;
 
 /// Identity and endpoint captured when the user chooses a Xiaomi device.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,12 +112,18 @@ pub(crate) fn shelf_phase(
 /// picker. The list is capped at [`MAX_ROWS`] visible rows.
 pub(crate) fn shelf_window_size(expanded: bool, rows: usize) -> (f32, f32) {
     if !expanded {
-        return (SHELF_W, SHELF_H);
+        return (
+            SHELF_W + 2.0 * SHELF_SHADOW_PAD,
+            SHELF_H + 2.0 * SHELF_SHADOW_PAD,
+        );
     }
     let visible_rows = rows.clamp(1, MAX_ROWS);
     #[allow(clippy::cast_precision_loss)]
-    let list_h = 88.0 + visible_rows as f32 * ROW_H + 44.0;
-    (SHELF_W, SHELF_H + 10.0 + list_h)
+    let list_h = design(88.0 + visible_rows as f32 * 52.0 + 44.0);
+    (
+        SHELF_W + 2.0 * SHELF_SHADOW_PAD,
+        SHELF_H + 2.0 * SHELF_SHADOW_PAD + design(10.0) + list_h,
+    )
 }
 
 /// Refuse ambiguous identities and changed endpoints rather than redirecting a send.
@@ -156,16 +172,16 @@ fn action_button(
     let button = div()
         .id(id)
         .debug_selector(move || id.into())
-        .h(px(32.))
-        .px(px(12.))
+        .h(px(design(32.)))
+        .px(px(design(12.)))
         .flex_shrink_0()
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(16.))
+        .rounded(px(design(16.)))
         .cursor_pointer()
-        .text_size(px(13.))
-        .line_height(px(18.))
+        .text_size(px(design(13.)))
+        .line_height(px(design(18.)))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .on_click(on_click)
         .child(label);
@@ -184,25 +200,162 @@ fn action_button(
     }
 }
 
-fn close_button(
+/// Smaller accent button matching the picker rows at the shelf's visual scale.
+fn send_button(
+    id: SharedString,
     p: &ui::Palette,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::AnyElement {
-    ui::lab::icon_button(
-        SharedString::from("shelf-close"),
-        "icons/dismiss-regular.svg",
-        14.,
-        30.,
-        p.muted(),
-        p,
-        on_click,
-    )
+    let debug_id = id.clone();
+    let hover_bg = argb(p.accent_hover);
+    let active_bg = argb(p.accent_pressed);
+    div()
+        .id(id)
+        .debug_selector(move || debug_id.to_string())
+        .h(px(design(32.)))
+        .px(px(design(12.)))
+        .min_w(px(design(48.)))
+        .flex_shrink_0()
+        .rounded(px(design(8.)))
+        .bg(argb(p.accent))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover_bg))
+        .active(move |style| style.bg(active_bg))
+        .on_click(on_click)
+        .text_size(px(design(13.)))
+        .line_height(px(design(18.)))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(argb(p.on_accent))
+        .child("发送")
+        .into_any_element()
+}
+
+fn shelf_hint(message: &str, p: &ui::Palette) -> gpui::AnyElement {
+    div()
+        .text_size(px(design(12.)))
+        .line_height(px(design(16.)))
+        .text_color(argb(p.muted()))
+        .child(message.to_owned())
+        .into_any_element()
+}
+
+fn shelf_device_tile(icon: ui::DeviceIcon, design_size: f32, p: &ui::Palette) -> gpui::AnyElement {
+    let size = design(design_size);
+    div()
+        .w(px(size))
+        .h(px(size))
+        .flex_shrink_0()
+        .rounded_full()
+        .bg(argb(p.bg_tertiary))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(icon.draw(size * 0.52, p.accent_text))
+        .into_any_element()
+}
+
+fn shelf_text_block(title: &str, subtitle: &str, p: &ui::Palette) -> gpui::AnyElement {
+    div()
+        .flex_1()
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .gap(px(design(2.)))
+        .child(
+            div()
+                .text_size(px(design(14.)))
+                .line_height(px(design(20.)))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(argb(p.text))
+                .text_ellipsis()
+                .child(title.to_owned()),
+        )
+        .child(
+            div()
+                .text_size(px(design(12.)))
+                .line_height(px(design(16.)))
+                .text_color(argb(p.muted()))
+                .text_ellipsis()
+                .child(subtitle.to_owned()),
+        )
+        .into_any_element()
+}
+
+fn placement_editor(p: &ui::Palette) -> gpui::AnyElement {
+    let edition = SharedString::from("shelf-placement-editor");
+    let debug_id = edition.clone();
+    div()
+        .id(edition)
+        .debug_selector(move || debug_id.to_string())
+        .size_full()
+        .p(px(SHELF_SHADOW_PAD))
+        .flex()
+        .items_center()
+        .child(
+            div()
+                .w_full()
+                .h(px(SHELF_H))
+                .px(px(CAPSULE_PAD_X))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(design(10.)))
+                .rounded(px(design(28.)))
+                .bg(argb(p.card_fill()))
+                .shadow(vec![ui::lab::soft_shadow(0.22, design(22.), design(8.))])
+                .cursor_move()
+                .on_mouse_down(gpui::MouseButton::Left, move |_, _window, _app| {
+                    crate::tray::begin_shelf_drag();
+                })
+                .child(
+                    div()
+                        .w(px(design(42.)))
+                        .h(px(design(42.)))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(argb(p.accent))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(ui::lab::named_icon("send", design(20.), p.on_accent)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(design(1.)))
+                        .child(
+                            div()
+                                .text_size(px(design(14.)))
+                                .line_height(px(design(20.)))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(argb(p.text))
+                                .child("拖动悬浮岛调整位置"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(design(12.)))
+                                .line_height(px(design(16.)))
+                                .text_color(argb(p.muted()))
+                                .child("拖动到合适位置后，在设置中点击保存"),
+                        ),
+                ),
+        )
+        .into_any_element()
 }
 
 impl Render for DropShelfView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         use ui::lab;
         let p = ui::palette_for_window(window.appearance());
+        if self.root.read(cx).shelf_placement_editing() {
+            return placement_editor(&p);
+        }
         let root = self.root.read(cx);
         let phase = root.shelf_phase();
         let expanded = root.shelf_expanded();
@@ -278,6 +431,9 @@ impl Render for DropShelfView {
                 },
             ),
         };
+        // Keep a progress surface visible for every sending state. Xiaomi
+        // transfers currently do not expose byte-level progress, so they use
+        // an indeterminate-looking fill instead of collapsing to an empty row.
         let percent = if phase == ShelfPhase::Sending && local_sending {
             progress.and_then(|(sent, total)| {
                 (total > 0).then(|| ((sent as f64 / total as f64).clamp(0.0, 1.0) * 100.0).round())
@@ -305,11 +461,21 @@ impl Render for DropShelfView {
                 let root_toggle = self.root.clone();
                 extras.push(action_button(
                     "shelf-choose-toggle",
-                    if expanded { "收起" } else { "选择设备" },
+                    "选择设备",
                     true,
                     &p,
                     move |_, _, app| {
                         root_toggle.update(app, |root, cx| root.shelf_toggle_choose(cx));
+                    },
+                ));
+                let root_collapse = self.root.clone();
+                extras.push(action_button(
+                    "shelf-collapse",
+                    "收起",
+                    false,
+                    &p,
+                    move |_, _, app| {
+                        root_collapse.update(app, |root, cx| root.shelf_collapse(cx));
                     },
                 ));
             }
@@ -326,18 +492,18 @@ impl Render for DropShelfView {
                         },
                     ));
                 }
-                if let Some(pct) = percent {
-                    extras.push(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(px(13.))
-                            .line_height(px(18.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(argb(p.accent_text))
-                            .child(format!("{pct:.0}%"))
-                            .into_any_element(),
-                    );
-                }
+                let progress_label =
+                    percent.map_or_else(|| "传输中".to_owned(), |pct| format!("{pct:.0}%"));
+                extras.push(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(design(13.)))
+                        .line_height(px(design(18.)))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(argb(p.accent_text))
+                        .child(progress_label)
+                        .into_any_element(),
+                );
             }
             ShelfPhase::Done => {
                 let root_open = self.root.clone();
@@ -365,14 +531,9 @@ impl Render for DropShelfView {
             }
             ShelfPhase::Dragging => {}
         }
-        let root_close = self.root.clone();
-        let close = close_button(&p, move |_, _, app| {
-            root_close.update(app, |root, cx| root.shelf_close(cx));
-        });
-
         let circular_tile = div()
-            .w(px(42.))
-            .h(px(42.))
+            .w(px(design(42.)))
+            .h(px(design(42.)))
             .flex_shrink_0()
             .rounded_full()
             .bg(argb(if phase == ShelfPhase::Failed {
@@ -391,62 +552,81 @@ impl Render for DropShelfView {
                 } else {
                     "send"
                 },
-                20.,
+                design(20.),
                 p.on_accent,
             ));
 
-        let mut capsule_children: Vec<gpui::AnyElement> = vec![
-            circular_tile.into_any_element(),
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .flex()
-                .flex_col()
-                .gap(px(1.))
-                .child(
-                    div()
-                        .text_size(px(14.))
-                        .line_height(px(20.))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(argb(p.text))
-                        .text_ellipsis()
-                        .child(title),
+        let drag_root = self.root.clone();
+        let drag_handle = div()
+            .id("shelf-drag-handle")
+            .debug_selector(|| "shelf-drag-handle".into())
+            .flex_1()
+            .min_w(px(0.))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(design(10.)))
+            .when(phase == ShelfPhase::Staged, |element| {
+                element.cursor_move().on_mouse_down(
+                    gpui::MouseButton::Left,
+                    move |_, _window, app| {
+                        let paths = drag_root.read(app).shelf_files_for_drag();
+                        let _ = crate::shelf_drag_out::begin(paths);
+                    },
                 )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .line_height(px(16.))
-                        .text_color(argb(if phase == ShelfPhase::Failed {
-                            p.critical
-                        } else {
-                            p.muted()
-                        }))
-                        .text_ellipsis()
-                        .child(subtitle),
-                )
-                .into_any_element(),
-        ];
+            })
+            .child(circular_tile)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(design(1.)))
+                    .child(
+                        div()
+                            .text_size(px(design(14.)))
+                            .line_height(px(design(20.)))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(argb(p.text))
+                            .text_ellipsis()
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(design(12.)))
+                            .line_height(px(design(16.)))
+                            .text_color(argb(if phase == ShelfPhase::Failed {
+                                p.critical
+                            } else {
+                                p.muted()
+                            }))
+                            .text_ellipsis()
+                            .child(subtitle),
+                    )
+                    .into_any_element(),
+            );
+        let mut capsule_children: Vec<gpui::AnyElement> = vec![drag_handle.into_any_element()];
         capsule_children.extend(extras);
-        capsule_children.push(close);
 
-        let progress_row: Option<gpui::AnyElement> = percent.map(|pct| {
+        let progress_row: Option<gpui::AnyElement> = (phase == ShelfPhase::Sending).then(|| {
             #[allow(clippy::cast_possible_truncation)]
-            let fraction = (pct / 100.0).clamp(0.0, 1.0) as f32;
+            let fraction = percent.map_or(0.32, |pct| (pct / 100.0).clamp(0.0, 1.0)) as f32;
             div()
                 .w_full()
-                .pt(px(8.))
+                .pt(px(design(7.)))
                 .child(
                     div()
                         .w_full()
-                        .h(px(4.))
-                        .rounded(px(2.))
+                        .h(px(design(5.)))
+                        .rounded(px(design(3.)))
                         .bg(argb(p.bg_tertiary))
                         .overflow_hidden()
                         .child(
                             div()
                                 .h_full()
                                 .w(gpui::relative(fraction))
-                                .rounded(px(2.))
+                                .rounded(px(design(3.)))
                                 .bg(argb(p.accent)),
                         ),
                 )
@@ -463,24 +643,16 @@ impl Render for DropShelfView {
             .flex()
             .flex_col()
             .justify_center()
-            .rounded(px(28.))
+            .rounded(px(design(28.)))
             .bg(argb(p.card_fill()))
-            .border_1()
-            .border_color(argb(
-                if phase == ShelfPhase::Dragging || phase == ShelfPhase::Failed {
-                    p.accent
-                } else {
-                    p.design_stroke()
-                },
-            ))
-            .shadow(vec![lab::soft_shadow(0.22, 22., 8.)])
+            .shadow(vec![lab::soft_shadow(0.22, design(22.), design(8.))])
             .child(
                 div()
                     .w_full()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(10.))
+                    .gap(px(design(10.)))
                     .children(capsule_children),
             )
             .children(progress_row);
@@ -494,17 +666,17 @@ impl Render for DropShelfView {
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .px(px(16.))
-                .pt(px(12.))
+                .px(px(design(16.)))
+                .pt(px(design(12.)))
                 .child(
                     div()
-                        .text_size(px(15.))
-                        .line_height(px(22.))
+                        .text_size(px(design(15.)))
+                        .line_height(px(design(22.)))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(argb(p.text))
                         .child("选择设备"),
                 )
-                .child(lab::hint(&format!("{total_devices} 台可发送"), &p));
+                .child(shelf_hint(&format!("{total_devices} 台可发送"), &p));
             let mut rows: Vec<gpui::AnyElement> = Vec::new();
             let mut index = 0_usize;
             for peer in &peers {
@@ -517,7 +689,7 @@ impl Render for DropShelfView {
                     div()
                         .w_full()
                         .debug_selector(move || row_selector.clone())
-                        .px(px(16.))
+                        .px(px(design(16.)))
                         .child(
                             div()
                                 .w_full()
@@ -525,24 +697,21 @@ impl Render for DropShelfView {
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(10.))
+                                .gap(px(design(10.)))
                                 .border_t_1()
                                 .border_color(argb(p.design_stroke()))
-                                .child(lab::device_tile(
+                                .child(shelf_device_tile(
                                     ui::DeviceIcon::xiaomi(peer.device_type),
                                     38.,
-                                    true,
                                     &p,
                                 ))
-                                .child(lab::text_block(
+                                .child(shelf_text_block(
                                     &peer.name,
                                     &format!("小米互传 · {}:{}", peer.ip, peer.port),
                                     &p,
                                 ))
-                                .child(ui::button(
+                                .child(send_button(
                                     send_selector,
-                                    "发送",
-                                    ui::ButtonVariant::Accent,
                                     &p,
                                     cx.listener(move |_, _, _, cx| {
                                         let target = button_target.clone();
@@ -565,7 +734,7 @@ impl Render for DropShelfView {
                     div()
                         .w_full()
                         .debug_selector(move || row_selector.clone())
-                        .px(px(16.))
+                        .px(px(design(16.)))
                         .child(
                             div()
                                 .w_full()
@@ -573,24 +742,21 @@ impl Render for DropShelfView {
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(10.))
+                                .gap(px(design(10.)))
                                 .border_t_1()
                                 .border_color(argb(p.design_stroke()))
-                                .child(lab::device_tile(
+                                .child(shelf_device_tile(
                                     ui::DeviceIcon::localsend(&peer.device.info.device_type),
                                     38.,
-                                    true,
                                     &p,
                                 ))
-                                .child(lab::text_block(
+                                .child(shelf_text_block(
                                     peer.name(),
                                     &format!("{} · {}", peer.protocol_label(), peer.address()),
                                     &p,
                                 ))
-                                .child(ui::button(
+                                .child(send_button(
                                     send_selector,
-                                    "发送",
-                                    ui::ButtonVariant::Accent,
                                     &p,
                                     cx.listener(move |_, _, _, cx| {
                                         let peer = send_peer.clone();
@@ -613,9 +779,9 @@ impl Render for DropShelfView {
                 rows.push(
                     div()
                         .w_full()
-                        .px(px(16.))
-                        .py(px(16.))
-                        .child(lab::hint(empty, &p))
+                        .px(px(design(16.)))
+                        .py(px(design(16.)))
+                        .child(shelf_hint(empty, &p))
                         .into_any_element(),
                 );
             }
@@ -625,17 +791,17 @@ impl Render for DropShelfView {
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .px(px(16.))
-                .py(px(10.))
+                .px(px(design(16.)))
+                .py(px(design(10.)))
                 .child(
                     div()
-                        .text_size(px(13.))
-                        .line_height(px(18.))
+                        .text_size(px(design(13.)))
+                        .line_height(px(design(18.)))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(argb(p.text))
                         .child(format!("{files} 个文件")),
                 )
-                .child(lab::hint("仅发送文件，不投屏、不同步剪贴板", &p));
+                .child(shelf_hint("仅发送文件，不投屏、不同步剪贴板", &p));
             let list_viewport = div()
                 .id("shelf-peer-list")
                 .w_full()
@@ -654,11 +820,9 @@ impl Render for DropShelfView {
                 .min_h(px(0.))
                 .flex()
                 .flex_col()
-                .rounded(px(22.))
+                .rounded(px(design(22.)))
                 .bg(argb(p.card_fill()))
-                .border_1()
-                .border_color(argb(p.design_stroke()))
-                .shadow(vec![lab::soft_shadow(0.18, 18., 6.)])
+                .shadow(vec![lab::soft_shadow(0.18, design(18.), design(6.))])
                 .overflow_hidden()
                 .child(title_row)
                 .child(list_viewport)
@@ -680,10 +844,11 @@ impl Render for DropShelfView {
             .id("shelf-root")
             .debug_selector(|| "shelf-root".into())
             .size_full()
+            .p(px(SHELF_SHADOW_PAD))
             .flex()
             .flex_col()
             .justify_end()
-            .gap(px(10.))
+            .gap(px(design(10.)))
             .on_drag_move(cx.listener(
                 move |_, event: &gpui::DragMoveEvent<gpui::ExternalPaths>, _window, cx| {
                     let over = event.bounds.contains(&event.event.position);
@@ -702,6 +867,7 @@ impl Render for DropShelfView {
                 }),
             )
             .children(content)
+            .into_any_element()
     }
 }
 
@@ -783,9 +949,13 @@ mod tests {
 
     #[test]
     fn capsule_and_expanded_picker_sizes_are_bounded() {
-        assert_eq!(shelf_window_size(false, 0), (SHELF_W, SHELF_H));
+        let chrome = 2.0 * SHELF_SHADOW_PAD;
+        assert_eq!(
+            shelf_window_size(false, 0),
+            (SHELF_W + chrome, SHELF_H + chrome)
+        );
         let (w, h) = shelf_window_size(true, 2);
-        assert_eq!(w, SHELF_W);
+        assert_eq!(w, SHELF_W + chrome);
         assert!(h > SHELF_H);
         assert_eq!(shelf_window_size(true, 1), shelf_window_size(true, 0));
         assert_eq!(

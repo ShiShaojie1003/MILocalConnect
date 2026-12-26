@@ -10,16 +10,18 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64, Ordering};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFY_ICON_DATA_FLAGS, NOTIFY_ICON_INFOTIP_FLAGS, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER,
-    Shell_NotifyIconGetRect, Shell_NotifyIconW,
+    ABM_GETTASKBARPOS, APPBARDATA, ExtractIconExW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP,
+    NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFY_ICON_DATA_FLAGS, NOTIFY_ICON_INFOTIP_FLAGS,
+    NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, SHAppBarMessage, Shell_NotifyIconGetRect,
+    Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW,
-    EnumWindows, FindWindowW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
-    GetWindowRect, GetWindowThreadProcessId, HICON, HWND_NOTOPMOST, HWND_TOPMOST, IMAGE_ICON,
-    IsWindowVisible, LR_LOADFROMFILE, LoadImageW, PostMessageW, RegisterClassW,
+    BringWindowToTop, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DispatchMessageW, EnumWindows, FindWindowW, GetClientRect, GetCursorPos, GetForegroundWindow,
+    GetMessageW, GetWindowRect, GetWindowThreadProcessId, HICON, HWND_NOTOPMOST, HWND_TOPMOST,
+    IDI_APPLICATION, IsWindowVisible, LoadIconW, PostMessageW, RegisterClassW,
     SPI_GETCLIENTAREAANIMATION, SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetWindowPos, ShowWindow,
@@ -50,8 +52,6 @@ static PANEL_HWND: AtomicIsize = AtomicIsize::new(0);
 const PANEL_TITLE: &str = "MILocalConnect";
 /// Base message id for tray callback events.
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
-/// Internal watcher hook used to exercise the shelf in diagnostics.
-const WM_SHELF_SHOW: u32 = WM_APP + 2;
 /// Ends a shelf preview the same way releasing a drag does.
 const WM_SHELF_HIDE: u32 = WM_APP + 3;
 /// Tray-thread message asking to reposition the hidden drag hot zone.
@@ -60,17 +60,38 @@ const WM_HOTZONE_REFRESH: u32 = WM_APP + 4;
 /// accent reset). Cross-thread Win32 calls behave like an external caller and
 /// let GPUI process the resulting window messages from its normal loop.
 const WM_SHELF_OP: u32 = WM_APP + 5;
+/// Cross-process request from a second launch to reveal the main window.
+const WM_OPEN_PANEL_REQUEST: u32 = WM_APP + 6;
 /// Win32 power broadcast sent to top-level windows when the system suspends or wakes.
 const WM_POWERBROADCAST: u32 = 0x0218;
 /// System resumed from sleep/hibernation following user activity.
 const PBT_APMRESUMESUSPEND: usize = 0x0007;
 /// System resumed automatically from a low-power state.
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+/// Which resident tray surface the latest click asked to show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TrayFlyoutKind {
+    /// The original rich panel: radar, connected devices, clipboard and footer.
+    Rich,
+    /// The compact two-action menu, shown at 60% of its original design size.
+    Compact,
+}
+
 // Low bit is desired visibility; upper bits identify the latest user action.
 static FLYOUT_DESIRED: AtomicU64 = AtomicU64::new(0);
+static FLYOUT_KIND: AtomicU8 = AtomicU8::new(0);
 static FLYOUT_DISCOVER_REQUESTED: AtomicBool = AtomicBool::new(false);
 
-/// Whether the compact GPUI tray flyout is requested.
+/// The tray surface requested by the latest left/right click.
+pub(crate) fn flyout_kind() -> TrayFlyoutKind {
+    if FLYOUT_KIND.load(Ordering::SeqCst) == 1 {
+        TrayFlyoutKind::Compact
+    } else {
+        TrayFlyoutKind::Rich
+    }
+}
+
+/// Whether the GPUI tray flyout is requested.
 pub fn flyout_requested() -> bool {
     flyout_revision() & 1 != 0
 }
@@ -83,13 +104,17 @@ fn next_flyout_state(state: u64, visible: bool) -> u64 {
     (state.wrapping_add(2) & !1) | u64::from(visible)
 }
 
-fn toggle_flyout() -> bool {
+fn toggle_flyout(kind: TrayFlyoutKind) -> bool {
+    let previous_kind = flyout_kind();
+    FLYOUT_KIND.store(u8::from(kind == TrayFlyoutKind::Compact), Ordering::SeqCst);
     let previous = FLYOUT_DESIRED
         .try_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
-            Some(next_flyout_state(state, state & 1 == 0))
+            let same_surface = previous_kind == kind;
+            let visible = !same_surface || state & 1 == 0;
+            Some(next_flyout_state(state, visible))
         })
         .expect("flyout update is infallible");
-    previous & 1 == 0
+    previous & 1 == 0 || previous_kind != kind
 }
 
 /// A delayed failure or focus event must not cancel a newer user action.
@@ -102,7 +127,7 @@ pub(crate) fn dismiss_flyout_revision(revision: u64) {
     );
 }
 
-/// Consumes the discovery request associated with an opening click.
+/// Consumes the discovery request associated with opening the rich tray panel.
 pub fn take_flyout_discover_request() -> bool {
     FLYOUT_DISCOVER_REQUESTED.swap(false, Ordering::SeqCst)
 }
@@ -152,6 +177,7 @@ pub(crate) fn find_flyout_hwnd() -> Option<HWND> {
 
 /// Requests the tray flyout for the screenshot pass, which has no tray icon.
 pub(crate) fn request_flyout_for_screenshot() {
+    FLYOUT_KIND.store(0, Ordering::SeqCst);
     let _ = FLYOUT_DESIRED.try_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
         Some(next_flyout_state(state, true))
     });
@@ -167,11 +193,9 @@ pub(crate) fn show_flyout_window_for_screenshot() -> bool {
         let _ = crate::appearance::set_window_corner(hwnd, false);
         let dpi = GetDpiForWindow(hwnd) as f32;
         let scale = if dpi > 0.0 { dpi / 96.0 } else { 1.0 };
-        let width = (FLYOUT_W * scale).round().max(1.0) as i32;
-        let height = (f32::from(crate::settings::Settings::load().effective_tray_panel_height())
-            * scale)
-            .round()
-            .max(1.0) as i32;
+        let (width, height) = flyout_size(flyout_kind());
+        let width = (width * scale).round().max(1.0) as i32;
+        let height = (height * scale).round().max(1.0) as i32;
         SetWindowPos(
             hwnd,
             None,
@@ -194,8 +218,8 @@ pub fn show_flyout_window() -> bool {
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
     };
     unsafe {
-        // The flyout is a square-cornered rectangular panel: drop the Win11
-        // rounded mask so the complete rectangular surface is visible.
+        // The flyout paints its own large rounded surface on a transparent
+        // window; turn off the system corner mask so that radius is preserved.
         let _ = crate::appearance::set_window_corner(hwnd, false);
         let mut point = POINT::default();
         if GetCursorPos(&mut point).is_err() {
@@ -217,16 +241,19 @@ pub fn show_flyout_window() -> bool {
         let margin = ((12.0 * scale).round() as i32)
             .min((area_width - 1) / 2)
             .min((area_height - 1) / 2);
-        let width = ((FLYOUT_W * scale).round() as i32)
+        let bottom_edge = flyout_bottom_edge(area, taskbar_rect());
+        let available_height = (bottom_edge - area.top - 2 * margin).max(1);
+        let (width, height_dips) = flyout_size(flyout_kind());
+        let width = ((width * scale).round() as i32)
             .min(area_width - 2 * margin)
             .max(1);
-        let height_dips =
-            f32::from(crate::settings::Settings::load().effective_tray_panel_height());
         let height = ((height_dips * scale).round() as i32)
-            .min(area_height - 2 * margin)
+            .min(available_height)
             .max(1);
         let x = (point.x - width / 2).clamp(area.left + margin, area.right - width - margin);
-        let y = (point.y - height).clamp(area.top + margin, area.bottom - height - margin);
+        let min_y = area.top + margin;
+        let max_y = (bottom_edge - height - margin).max(min_y);
+        let y = (point.y - height).clamp(min_y, max_y);
         if SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
@@ -286,8 +313,66 @@ pub fn hide_flyout_window() {
 
 /// Window title of the compact drag-and-drop send shelf.
 pub const SHELF_TITLE: &str = "MILocalConnect 快传";
-/// Tray flyout width in DIPs.
+/// Rich tray panel width in DIPs.
 pub const FLYOUT_W: f32 = 340.0;
+/// Large corner radius of the rich tray flyout in DIPs.
+pub const FLYOUT_RADIUS: f32 = 24.0;
+/// Scale of the compact right-click tray context menu relative to its original design.
+pub const FLYOUT_SCALE: f32 = 0.6;
+/// Compact two-action tray menu dimensions in DIPs.
+pub const COMPACT_FLYOUT_W: f32 = 236.0 * FLYOUT_SCALE;
+pub const COMPACT_FLYOUT_H: f32 = 136.0 * FLYOUT_SCALE;
+/// Corner radius of the compact tray menu, proportionally larger than the
+/// rich flyout because its surface is scaled down to 60%.
+pub const COMPACT_FLYOUT_RADIUS: f32 = 18.0;
+
+/// Current taskbar bounds. For an auto-hidden taskbar this is still its docked
+/// strip, which is exactly what the flyout must stay clear of when Windows
+/// reports the whole monitor as the work area.
+fn taskbar_rect() -> Option<RECT> {
+    let mut data = APPBARDATA {
+        cbSize: u32::try_from(std::mem::size_of::<APPBARDATA>()).ok()?,
+        ..Default::default()
+    };
+    // SAFETY: `data` is a correctly sized APPBARDATA and the call only reads
+    // the taskbar bounds into it.
+    if unsafe { SHAppBarMessage(ABM_GETTASKBARPOS, &mut data) } == 0 {
+        return None;
+    }
+    Some(data.rc)
+}
+
+/// Lowest pixel the flyout may occupy, excluding its usual outer margin.
+///
+/// A visible bottom taskbar is already excluded from the work area. When it is
+/// auto-hidden the work area reaches the monitor edge, so use the taskbar's
+/// docked top edge instead and lift the flyout above it. Top, left and right
+/// taskbars never reduce the bottom edge.
+fn flyout_bottom_edge(work: RECT, taskbar: Option<RECT>) -> i32 {
+    let Some(bar) = taskbar else {
+        return work.bottom;
+    };
+    let bar_width = bar.right - bar.left;
+    let bar_height = bar.bottom - bar.top;
+    let is_bottom_dock =
+        bar_width > bar_height && bar_height > 0 && bar.top > work.top && bar.bottom >= work.bottom;
+    if is_bottom_dock {
+        bar.top.min(work.bottom)
+    } else {
+        work.bottom
+    }
+}
+
+/// Initial/logical size of the tray surface selected by the latest click.
+pub(crate) fn flyout_size(kind: TrayFlyoutKind) -> (f32, f32) {
+    match kind {
+        TrayFlyoutKind::Rich => (
+            FLYOUT_W,
+            f32::from(crate::settings::Settings::load().effective_tray_panel_height()),
+        ),
+        TrayFlyoutKind::Compact => (COMPACT_FLYOUT_W, COMPACT_FLYOUT_H),
+    }
+}
 
 /// Resizes the tray flyout to `height_dips` DIPs while keeping its bottom edge
 /// anchored (the flyout opens above the tray icon), clamped to the work area.
@@ -332,13 +417,14 @@ pub fn resize_flyout_window(window: &mut gpui::Window, height_dips: f32) -> bool
         }
         let area = info.rcWork;
         let margin = (12.0 * scale).round() as i32;
+        let bottom_edge = flyout_bottom_edge(area, taskbar_rect());
         let width = (outer.right - outer.left).max(1);
         // Keep the bottom edge anchored inside the work area and cap the
         // height by the space above it, so dragging past the top of the screen
         // stops at the margin instead of pushing the bottom edge downward.
         let bottom = outer.bottom.clamp(
             area.top + margin + 1,
-            (area.bottom - margin).max(area.top + margin + 1),
+            (bottom_edge - margin).max(area.top + margin + 1),
         );
         let max_h = (bottom - (area.top + margin)).max(1);
         let target_h = ((f64::from(height_dips) * scale).round() as i32).clamp(1, max_h);
@@ -377,7 +463,7 @@ static SHELF_SHOW_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// The user released a drag that had shown the shelf.
 static SHELF_RELEASE_REQUESTED: AtomicBool = AtomicBool::new(false);
 
-/// Requests the manual quick-send shelf (tray flyout fallback).
+/// Requests the manual quick-send shelf from the rich tray panel footer.
 pub fn request_shelf_show() {
     SHELF_SHOW_REQUESTED.store(true, Ordering::SeqCst);
 }
@@ -403,9 +489,9 @@ pub fn take_shelf_close_request() -> bool {
     SHELF_CLOSE_REQUESTED.swap(false, Ordering::SeqCst)
 }
 
-/// Updates the anchor of the invisible OLE drag hot zone (EveryDrop-style).
-pub(crate) fn configure_hotzone(position: crate::settings::DropShelfPosition, offset_dips: u16) {
-    crate::drag_hotzone::configure(position, offset_dips);
+/// Updates the placement of the invisible OLE drag hot zone.
+pub(crate) fn configure_hotzone(placement: crate::settings::DropShelfPlacement) {
+    crate::drag_hotzone::configure(placement);
 }
 
 /// Whether a file drag is currently hovering the hidden hot zone.
@@ -438,10 +524,9 @@ pub(crate) fn refresh_hotzone() {
 /// Starts the tray icon thread.
 pub fn start() -> Result<(), String> {
     bind_process_id();
-    let icon_path = write_icon_file()?;
     std::thread::Builder::new()
         .name("mcl-tray".to_owned())
-        .spawn(move || tray_thread(icon_path))
+        .spawn(tray_thread)
         .map_err(|error| format!("无法启动托盘线程：{error}"))?;
     Ok(())
 }
@@ -526,12 +611,143 @@ pub(crate) fn place_shelf(
     (x, y, width, height)
 }
 
-/// Positions the send shelf on the active monitor's work area, honouring the
-/// configured anchor position, bottom lift and per-monitor DPI.
-pub fn position_shelf_window(position: crate::settings::DropShelfPosition, offset_dips: u16) {
+fn primary_work_area() -> Option<(i32, i32, i32, i32)> {
     use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+        GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
     };
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return None;
+        }
+        let area = info.rcWork;
+        Some((area.left, area.top, area.right, area.bottom))
+    }
+}
+
+/// Physical pixels the window frame adds around the GPUI client surface.
+fn shelf_frame_extents(hwnd: HWND) -> (i32, i32) {
+    unsafe {
+        let mut outer = RECT::default();
+        let mut client = RECT::default();
+        if GetWindowRect(hwnd, &mut outer).is_err() || GetClientRect(hwnd, &mut client).is_err() {
+            return (0, 0);
+        }
+        (
+            ((outer.right - outer.left) - (client.right - client.left)).max(0),
+            ((outer.bottom - outer.top) - (client.bottom - client.top)).max(0),
+        )
+    }
+}
+
+/// Places a shelf window in one primary work area.
+///
+/// Presets keep their historical edge, margin and lift semantics. A saved
+/// position stores the top-left corner as a fraction of the available travel
+/// range, so the whole window stays inside the work area at any size or DPI.
+#[must_use]
+pub(crate) fn positioned_shelf_rect(
+    work: (i32, i32, i32, i32),
+    scale: f32,
+    frame_w: i32,
+    frame_h: i32,
+    content_w: f32,
+    content_h: f32,
+    placement: crate::settings::DropShelfPlacement,
+) -> (i32, i32, i32, i32) {
+    use crate::settings::DropShelfPlacement;
+
+    let (left, top, right, bottom) = work;
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let scale_dimension = |value: f32, frame: i32| {
+        let size = if value.is_finite() {
+            value.max(1.0)
+        } else {
+            1.0
+        };
+        ((size * scale).round().max(1.0) as i32).saturating_add(frame.max(0))
+    };
+    let outer_w = scale_dimension(content_w, frame_w);
+    let outer_h = scale_dimension(content_h, frame_h);
+    let work_w = (right - left).max(1);
+    let work_h = (bottom - top).max(1);
+
+    match placement {
+        DropShelfPlacement::Normalized { x, y } => {
+            let width = outer_w.min(work_w);
+            let height = outer_h.min(work_h);
+            let nx = if x.is_finite() {
+                x.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let ny = if y.is_finite() {
+                y.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let collapsed_h =
+                scale_dimension(crate::drop_shelf::shelf_window_size(false, 0).1, frame_h)
+                    .min(work_h);
+            let travel_x = (work_w - width).max(0);
+            let travel_y = (work_h - collapsed_h).max(0);
+            let x = left + (f64::from(nx) * f64::from(travel_x)).round() as i32;
+            let collapsed_y = top + (f64::from(ny) * f64::from(travel_y)).round() as i32;
+            // A bottom-half shelf grows upward, a top-half shelf grows
+            // downward. Keep the capsule itself at the saved position while
+            // the device picker opens or closes.
+            let shift = if placement.is_bottom() {
+                (height - collapsed_h).max(0)
+            } else {
+                0
+            };
+            let y = (collapsed_y - shift).clamp(top, top + (work_h - height).max(0));
+            (x, y, width, height)
+        }
+        DropShelfPlacement::Preset { position, offset } => {
+            let margin = (12.0 * scale).round().max(0.0) as i32;
+            let width = outer_w.min((work_w - 2 * margin).max(1));
+            let height = outer_h.min((work_h - 2 * margin).max(1));
+            let lift = if position.is_bottom() {
+                (f32::from(offset) * scale).round().max(0.0) as i32
+            } else {
+                0
+            };
+            let max_x = (right - margin - width).max(left);
+            let x = if position.is_right() {
+                right - margin - width
+            } else if matches!(position, crate::settings::DropShelfPosition::TopCenter) {
+                left + (work_w - width) / 2
+            } else {
+                left + margin
+            }
+            .clamp(left, max_x);
+            let max_y = (bottom - margin - height).max(top);
+            let y = if position.is_bottom() {
+                bottom - margin - lift - height
+            } else {
+                top + margin
+            }
+            .clamp(top, max_y);
+            (x, y, width, height)
+        }
+    }
+}
+
+/// Positions the shelf at its saved placement or legacy preset.
+pub fn position_shelf_window(
+    placement: crate::settings::DropShelfPlacement,
+    expanded: bool,
+    rows: usize,
+) {
     let Some(hwnd) = own_shelf_hwnd() else {
         return;
     };
@@ -549,56 +765,176 @@ pub fn position_shelf_window(position: crate::settings::DropShelfPosition, offse
         }
         return;
     }
+    let Some(work) = primary_work_area() else {
+        return;
+    };
+    let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) } as f32;
+    let scale = if dpi > 0.0 { dpi / 96.0 } else { 1.0 };
+    let (frame_w, frame_h) = shelf_frame_extents(hwnd);
+    let (content_w, content_h) = crate::drop_shelf::shelf_window_size(expanded, rows);
+    let (x, y, _width, _height) = positioned_shelf_rect(
+        work, scale, frame_w, frame_h, content_w, content_h, placement,
+    );
     unsafe {
-        let mut cursor = POINT::default();
-        let monitor = if GetCursorPos(&mut cursor).is_ok() {
-            MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST)
-        } else {
-            windows::Win32::Graphics::Gdi::MonitorFromWindow(
-                hwnd,
-                windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTOPRIMARY,
-            )
-        };
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
-            return;
-        }
-        let area = info.rcWork;
-        let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) as f32;
-        let scale = if dpi > 0.0 { dpi / 96.0 } else { 1.0 };
-        // Account for the invisible DWM frame so the client area matches the
-        // shelf design size in DIPs after placement.
-        let mut outer = RECT::default();
-        let mut client = RECT::default();
-        let _ = GetWindowRect(hwnd, &mut outer);
-        let _ = GetClientRect(hwnd, &mut client);
-        let frame_w = ((outer.right - outer.left) - (client.right - client.left)).max(0);
-        let frame_h = ((outer.bottom - outer.top) - (client.bottom - client.top)).max(0);
-        let design_w =
-            crate::drop_shelf::SHELF_W + f32::from(i16::try_from(frame_w).unwrap_or(0)) / scale;
-        let design_h =
-            crate::drop_shelf::SHELF_H + f32::from(i16::try_from(frame_h).unwrap_or(0)) / scale;
-        let (x, y, width, height) = place_shelf(
-            (area.left, area.top, area.right, area.bottom),
-            scale,
-            design_w,
-            design_h,
-            position,
-            offset_dips,
-        );
         let _ = SetWindowPos(
             hwnd,
             None,
             x,
             y,
-            width,
-            height,
-            SWP_NOACTIVATE | SWP_NOZORDER,
+            0,
+            0,
+            // GPUI's Window::resize owns native resizing: it updates the
+            // renderer and input layout together. Resizing synchronously here
+            // leaves DirectComposition at the old height, so an expanded
+            // picker is laid out in a clipped surface. Reposition only; the
+            // poller asks GPUI to resize the window to the same content size.
+            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
         );
     }
+}
+
+static SHELF_DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SHELF_DRAG_GRAB_X: AtomicIsize = AtomicIsize::new(0);
+static SHELF_DRAG_GRAB_Y: AtomicIsize = AtomicIsize::new(0);
+
+/// Starts the placement editor drag without entering Win32's modal move loop.
+/// GPUI invokes this from inside an update, where a nested `SendMessageW`
+/// loop would re-enter the already borrowed app state. The poll loop advances
+/// the window from the physical cursor position instead.
+pub(crate) fn begin_shelf_drag() {
+    let Some(hwnd) = own_shelf_hwnd() else {
+        return;
+    };
+    let mut cursor = POINT::default();
+    let mut outer = RECT::default();
+    unsafe {
+        if GetCursorPos(&mut cursor).is_err() || GetWindowRect(hwnd, &mut outer).is_err() {
+            return;
+        }
+        let _ = SetCapture(hwnd);
+    }
+    SHELF_DRAG_GRAB_X.store(cursor.x as isize - outer.left as isize, Ordering::SeqCst);
+    SHELF_DRAG_GRAB_Y.store(cursor.y as isize - outer.top as isize, Ordering::SeqCst);
+    SHELF_DRAG_ACTIVE.store(true, Ordering::SeqCst);
+}
+
+/// Stops the placement editor drag and hands mouse input back to the desktop.
+pub(crate) fn end_shelf_drag() {
+    if SHELF_DRAG_ACTIVE.swap(false, Ordering::SeqCst) {
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+    }
+}
+
+/// Moves the placement preview with the physical cursor while the mouse
+/// button is held, clamped so the whole window stays in the primary work area.
+/// Returns whether the window moved on this tick.
+pub(crate) fn advance_shelf_drag() -> bool {
+    if !SHELF_DRAG_ACTIVE.load(Ordering::SeqCst) {
+        return false;
+    }
+    if !left_mouse_button_down() {
+        end_shelf_drag();
+        return false;
+    }
+    let Some(hwnd) = own_shelf_hwnd() else {
+        end_shelf_drag();
+        return false;
+    };
+    let Some(work) = primary_work_area() else {
+        return false;
+    };
+    let mut cursor = POINT::default();
+    let mut outer = RECT::default();
+    if unsafe { GetCursorPos(&mut cursor) }.is_err() {
+        return false;
+    }
+    if unsafe { GetWindowRect(hwnd, &mut outer) }.is_err() {
+        return false;
+    }
+    let grab_x = SHELF_DRAG_GRAB_X.load(Ordering::SeqCst);
+    let grab_y = SHELF_DRAG_GRAB_Y.load(Ordering::SeqCst);
+    let width = outer.right - outer.left;
+    let height = outer.bottom - outer.top;
+    let min_x = work.0;
+    let min_y = work.1;
+    let max_x = (work.2 - width).max(min_x);
+    let max_y = (work.3 - height).max(min_y);
+    let x = (cursor.x as isize - grab_x).clamp(min_x as isize, max_x as isize) as i32;
+    let y = (cursor.y as isize - grab_y).clamp(min_y as isize, max_y as isize) as i32;
+    if x == outer.left && y == outer.top {
+        return false;
+    }
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
+        )
+        .is_ok()
+    }
+}
+
+/// The rectangle of the fully visible 60% capsule (excluding its soft shadow)
+/// inside the hidden hot-zone window.
+pub(crate) fn shelf_hot_rect(
+    placement: crate::settings::DropShelfPlacement,
+) -> Option<(i32, i32, i32, i32)> {
+    let hwnd = own_shelf_hwnd()?;
+    let work = primary_work_area()?;
+    let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) } as f32;
+    let scale = if dpi > 0.0 { dpi / 96.0 } else { 1.0 };
+    let (frame_w, frame_h) = shelf_frame_extents(hwnd);
+    let (content_w, content_h) = crate::drop_shelf::shelf_window_size(false, 0);
+    let (x, y, width, height) = positioned_shelf_rect(
+        work, scale, frame_w, frame_h, content_w, content_h, placement,
+    );
+    let capsule_w = (crate::drop_shelf::SHELF_W * scale).round().max(1.0) as i32;
+    let capsule_h = (crate::drop_shelf::SHELF_H * scale).round().max(1.0) as i32;
+    let capsule_w = capsule_w.min(width);
+    let capsule_h = capsule_h.min(height);
+    Some((
+        x + (width - capsule_w) / 2,
+        y + (height - capsule_h) / 2,
+        capsule_w,
+        capsule_h,
+    ))
+}
+
+/// Reads the current window rectangle back as a normalized primary-work-area
+/// placement. Called only after a successful drag in the placement editor.
+pub(crate) fn current_shelf_placement() -> Option<(f32, f32)> {
+    let hwnd = own_shelf_hwnd()?;
+    let work = primary_work_area()?;
+    let mut outer = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut outer) }.is_err() {
+        return None;
+    }
+    Some(normalized_shelf_origin(work, &outer))
+}
+
+fn normalized_shelf_origin(work: (i32, i32, i32, i32), outer: &RECT) -> (f32, f32) {
+    let (left, top, right, bottom) = work;
+    let width = outer.right - outer.left;
+    let height = outer.bottom - outer.top;
+    let travel_x = ((right - left) - width).max(0);
+    let travel_y = ((bottom - top) - height).max(0);
+    let x = if travel_x > 0 {
+        ((outer.left - left) as f32 / travel_x as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let y = if travel_y > 0 {
+        ((outer.top - top) as f32 / travel_y as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (x, y)
 }
 
 /// Reveal state of the shelf window's DWM accent.
@@ -846,6 +1182,7 @@ pub fn fit_own_window_content(
 
 /// Hides the send shelf; the window and its view stay alive for the next drag.
 pub fn hide_shelf_window() {
+    end_shelf_drag();
     SHELF_REVEAL_WANTED.store(false, Ordering::SeqCst);
     let state = SHELF_REVEAL_STATE.load(Ordering::SeqCst);
     SHELF_REVEAL_TICKS.store(0, Ordering::SeqCst);
@@ -858,7 +1195,7 @@ pub fn hide_shelf_window() {
 }
 
 /// Tray thread body: register the class, add the icon, pump messages.
-fn tray_thread(icon_path: PathBuf) {
+fn tray_thread() {
     eprintln!("[tray] 线程已启动");
     unsafe {
         let class_name = w!("MclTrayHost");
@@ -886,15 +1223,10 @@ fn tray_thread(icon_path: PathBuf) {
         )
         .expect("CreateWindowExW for tray host");
 
-        let hicon = LoadImageW(
-            None,
-            PCWSTR(to_wide(&icon_path.to_string_lossy()).as_ptr()),
-            IMAGE_ICON,
-            32,
-            32,
-            LR_LOADFROMFILE,
-        )
-        .unwrap_or_default();
+        // The icon is already embedded in the executable's resources. Extract
+        // it directly instead of requiring write access to AppData: read-only
+        // or otherwise protected profiles must still get a working tray icon.
+        let hicon = load_app_icon();
 
         let mut tips = [0_u16; 128];
         for (slot, unit) in tips.iter_mut().zip("MILocalConnect".encode_utf16()) {
@@ -910,13 +1242,25 @@ fn tray_thread(icon_path: PathBuf) {
             szTip: tips,
             ..Default::default()
         };
-        let added = Shell_NotifyIconW(NIM_ADD, &nid);
+        // Explorer may still be bringing up the taskbar just after login, or
+        // may briefly reject NIM_ADD right after a previous tray host exited.
+        // Keep trying for a short while instead of giving up the icon (and
+        // the only way to reach a quiet login launch) on the first failure.
+        let mut added = BOOL(0);
+        for attempt in 0..20 {
+            added = Shell_NotifyIconW(NIM_ADD, &nid);
+            if added.as_bool() {
+                break;
+            }
+            if attempt < 19 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
         eprintln!("[tray] Shell_NotifyIconW = {:?}", added);
         if !added.as_bool() {
             eprintln!("<- 托盘图标注册失败");
             return;
         }
-        eprintln!("[tray] 图标已注册");
         TRAY_HWND.store(hwnd.0 as isize, std::sync::atomic::Ordering::SeqCst);
 
         // The hidden OLE drop-target hot zone must live on this message-pumping
@@ -924,7 +1268,7 @@ fn tray_thread(icon_path: PathBuf) {
         // the loop exits; dropping revokes the drop target and destroys it.
         let hotzone = crate::drag_hotzone::create();
         if hotzone.is_none() {
-            eprintln!("[tray] 拖拽热区注册失败，悬浮岛仅能通过托盘「手动快传」打开");
+            eprintln!("[tray] 拖拽热区注册失败，无法通过文件拖入呼出悬浮岛");
         }
         let _hotzone = hotzone;
 
@@ -937,6 +1281,23 @@ fn tray_thread(icon_path: PathBuf) {
 
         nid.uFlags = NOTIFY_ICON_DATA_FLAGS(NIF_MESSAGE.0);
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        let _ = DestroyIcon(hicon);
+    }
+}
+
+/// Loads the application icon from this executable's embedded resources.
+fn load_app_icon() -> HICON {
+    unsafe {
+        if let Ok(executable) = std::env::current_exe() {
+            let wide = to_wide(&executable.to_string_lossy());
+            let mut icon = HICON::default();
+            if ExtractIconExW(PCWSTR(wide.as_ptr()), 0, Some(&mut icon), None, 1) > 0
+                && !icon.0.is_null()
+            {
+                return icon;
+            }
+        }
+        LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
     }
 }
 
@@ -947,10 +1308,6 @@ unsafe extern "system" fn tray_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_SHELF_SHOW {
-        SHELF_SHOW_REQUESTED.store(true, Ordering::SeqCst);
-        return LRESULT(0);
-    }
     if msg == WM_SHELF_HIDE {
         SHELF_RELEASE_REQUESTED.store(true, Ordering::SeqCst);
         return LRESULT(0);
@@ -963,6 +1320,10 @@ unsafe extern "system" fn tray_wndproc(
         run_shelf_op(wparam.0);
         return LRESULT(0);
     }
+    if msg == WM_OPEN_PANEL_REQUEST {
+        SHOW_REQUESTED.store(true, Ordering::SeqCst);
+        return LRESULT(0);
+    }
     if msg == WM_POWERBROADCAST && matches!(wparam.0, PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC)
     {
         WAKE_REQUESTED.store(true, Ordering::SeqCst);
@@ -971,17 +1332,42 @@ unsafe extern "system" fn tray_wndproc(
     if msg == WM_TRAY_CALLBACK {
         match (lparam.0 & 0xFFFF) as u32 {
             WM_LBUTTONUP => {
-                eprintln!("[tray] 左键消息到达");
-                toggle_panel();
+                if toggle_flyout(TrayFlyoutKind::Rich) {
+                    FLYOUT_DISCOVER_REQUESTED.store(true, Ordering::SeqCst);
+                }
             }
-            WM_RBUTTONUP if toggle_flyout() => {
-                FLYOUT_DISCOVER_REQUESTED.store(true, Ordering::SeqCst);
+            WM_RBUTTONUP => {
+                toggle_flyout(TrayFlyoutKind::Compact);
             }
             _ => {}
         }
         return LRESULT(0);
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// Left click toggles the main panel: visible panels hide, hidden ones show.
+///
+/// The click point is captured because the panel is anchored to the tray
+/// icon: the window centres horizontally on it and sits just above.
+fn toggle_panel() {
+    let mut point = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut point);
+    }
+    CLICK_X.store(point.x, Ordering::SeqCst);
+    CLICK_Y.store(point.y, Ordering::SeqCst);
+    let Some(hwnd) = find_panel_hwnd() else {
+        return;
+    };
+    unsafe {
+        if IsWindowVisible(hwnd).as_bool() {
+            // The view fades out first and then hides itself.
+            request_hide();
+        } else {
+            show_panel();
+        }
+    }
 }
 
 /// Requests the gpui main loop to reveal the panel.
@@ -1269,33 +1655,6 @@ fn notify_balloon(title: &str, body: &str) {
     }
 }
 
-/// Left click toggles: visible panels hide, hidden ones show.
-///
-/// The click point is captured because the panel is anchored to the tray
-/// icon: the window centres horizontally on it and sits just above.
-fn toggle_panel() {
-    let mut point = POINT::default();
-    unsafe {
-        let _ = GetCursorPos(&mut point);
-    }
-    CLICK_X.store(point.x, Ordering::SeqCst);
-    CLICK_Y.store(point.y, Ordering::SeqCst);
-    let Some(hwnd) = find_panel_hwnd() else {
-        eprintln!("[tray] toggle: find_panel_hwnd = None");
-        return;
-    };
-    unsafe {
-        if IsWindowVisible(hwnd).as_bool() {
-            // Not hidden here: the view fades out first, then hides itself.
-            request_hide();
-            eprintln!("[tray] toggle: hide requested");
-        } else {
-            eprintln!("[tray] toggle: requesting show");
-            show_panel();
-        }
-    }
-}
-
 /// Hides the panel window (used by the close interceptor).
 pub fn hide_panel() {
     if let Some(hwnd) = find_panel_hwnd() {
@@ -1367,34 +1726,14 @@ pub fn panel_origin_dips() -> Option<(f32, f32)> {
 /// Initial placement of the send shelf before its window exists: computed
 /// from the primary monitor's work area and system DPI, in DIPs.
 #[must_use]
-pub fn shelf_origin_dips(
-    position: crate::settings::DropShelfPosition,
-    offset_dips: u16,
-) -> Option<(f32, f32)> {
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO, MonitorFromPoint};
+pub fn shelf_origin_dips(placement: crate::settings::DropShelfPlacement) -> Option<(f32, f32)> {
     unsafe {
-        let monitor = MonitorFromPoint(
-            POINT { x: 0, y: 0 },
-            windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTOPRIMARY,
-        );
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
-            return None;
-        }
-        let area = info.rcWork;
+        let work = primary_work_area()?;
         let dpi = windows::Win32::UI::HiDpi::GetDpiForSystem() as f32;
         let scale = if dpi > 0.0 { dpi / 96.0 } else { 1.0 };
-        let (x, y, _, _) = place_shelf(
-            (area.left, area.top, area.right, area.bottom),
-            scale,
-            crate::drop_shelf::SHELF_W,
-            crate::drop_shelf::SHELF_H,
-            position,
-            offset_dips,
-        );
+        let (content_w, content_h) = crate::drop_shelf::shelf_window_size(false, 0);
+        let (x, y, _, _) =
+            positioned_shelf_rect(work, scale, 0, 0, content_w, content_h, placement);
         Some((x as f32 / scale, y as f32 / scale))
     }
 }
@@ -1552,8 +1891,8 @@ pub fn find_panel_hwnd() -> Option<HWND> {
 ///
 /// The show request is a static in this process, so a second launch must not
 /// flip it here — nothing would ever see it. The resident tray host window is
-/// found across processes and handed the same message a left click produces,
-/// so the panel is positioned for the click and plays its open animation.
+/// found across processes and asked to reveal the main window directly. Tray
+/// clicks open the context menu, so they no longer share this path.
 pub fn show_resident_panel() {
     unsafe {
         let _ = EnumWindows(Some(enumerate_tray_host), LPARAM(0));
@@ -1573,9 +1912,10 @@ unsafe extern "system" fn enumerate_tray_host(hwnd: HWND, _lparam: LPARAM) -> BO
     if String::from_utf16_lossy(&class[..class_len.max(0) as usize]) != "MclTrayHost" {
         return BOOL(1);
     }
-    // WM_TRAY_CALLBACK carrying WM_LBUTTONUP: exactly what a left click does.
+    // A second launch always reveals the main window, independently of the
+    // tray icon's left-click behavior.
     unsafe {
-        let _ = PostMessageW(Some(hwnd), WM_TRAY_CALLBACK, WPARAM(0), LPARAM(0x0202));
+        let _ = PostMessageW(Some(hwnd), WM_OPEN_PANEL_REQUEST, WPARAM(0), LPARAM(0));
     }
     BOOL(0)
 }
@@ -1632,17 +1972,6 @@ unsafe extern "system" fn enumerate_panel(hwnd: HWND, _lparam: LPARAM) -> BOOL {
     BOOL(0)
 }
 
-/// Writes the embedded icon to the settings directory for LoadImage.
-fn write_icon_file() -> Result<PathBuf, String> {
-    const ICON: &[u8] = include_bytes!("../assets/icon.ico");
-    let base = std::env::var_os("APPDATA").map_or_else(|| PathBuf::from("."), PathBuf::from);
-    let dir = base.join("MILocalConnect");
-    std::fs::create_dir_all(&dir).map_err(|error| format!("无法创建数据目录：{error}"))?;
-    let path = dir.join("icon.ico");
-    std::fs::write(&path, ICON).map_err(|error| format!("无法写入图标：{error}"))?;
-    Ok(path)
-}
-
 /// UTF-16 helper for Win32 string parameters.
 fn to_wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
@@ -1675,8 +2004,9 @@ mod flyout_tests {
 
 #[cfg(test)]
 mod shelf_geometry_tests {
-    use super::place_shelf;
-    use crate::settings::DropShelfPosition;
+    use super::{normalized_shelf_origin, place_shelf, positioned_shelf_rect};
+    use crate::settings::{DropShelfPlacement, DropShelfPosition};
+    use windows::Win32::Foundation::RECT;
 
     #[test]
     fn shelf_anchors_at_five_positions_with_dpi_and_lift() {
@@ -1733,5 +2063,101 @@ mod shelf_geometry_tests {
         let left = (-1280, -200, 0, 700);
         let (x, y, w, h) = place_shelf(left, 1.0, 360.0, 360.0, DropShelfPosition::TopRight, 12);
         assert_eq!((x, y, w, h), (-372, -188, 360, 360));
+    }
+
+    #[test]
+    fn saved_position_keeps_the_capsule_fixed_when_the_picker_opens() {
+        let work = (40, 60, 1960, 1140);
+        let (collapsed_w, collapsed_h) = crate::drop_shelf::shelf_window_size(false, 0);
+        let (expanded_w, expanded_h) = crate::drop_shelf::shelf_window_size(true, 2);
+        assert_eq!(collapsed_w, expanded_w);
+
+        let bottom = DropShelfPlacement::Normalized { x: 0.25, y: 0.75 };
+        let (x, top_y, w, collapsed_outer_h) =
+            positioned_shelf_rect(work, 1.0, 0, 0, collapsed_w, collapsed_h, bottom);
+        let (ex, ey, ew, eh) =
+            positioned_shelf_rect(work, 1.0, 0, 0, expanded_w, expanded_h, bottom);
+        assert_eq!((x, w, collapsed_outer_h), (451, 276, 89));
+        assert_eq!((ex, ew), (x, w));
+        // The capsule stays at the bottom of the window, halfway down the
+        // available travel range.
+        assert_eq!(ey + eh, top_y + collapsed_outer_h);
+        assert_eq!(ey, top_y - (eh - collapsed_outer_h));
+
+        let top = DropShelfPlacement::Normalized { x: 0.25, y: 0.25 };
+        let (_, collapsed_y, _, _) =
+            positioned_shelf_rect(work, 1.0, 0, 0, collapsed_w, collapsed_h, top);
+        let (_, expanded_y, _, _) =
+            positioned_shelf_rect(work, 1.0, 0, 0, expanded_w, expanded_h, top);
+        assert_eq!(collapsed_y, expanded_y, "a top-half picker grows downward");
+    }
+
+    #[test]
+    fn dragged_window_round_trips_through_normalized_placement() {
+        let work = (40, 60, 1960, 1140);
+        let placement = DropShelfPlacement::Normalized { x: 0.31, y: 0.67 };
+        let (content_w, content_h) = crate::drop_shelf::shelf_window_size(false, 0);
+        let (x, y, width, height) =
+            positioned_shelf_rect(work, 1.5, 4, 6, content_w, content_h, placement);
+        let outer = RECT {
+            left: x,
+            top: y,
+            right: x + width,
+            bottom: y + height,
+        };
+        let (nx, ny) = normalized_shelf_origin(work, &outer);
+        assert!((nx - 0.31).abs() < 0.002, "{nx}");
+        assert!((ny - 0.67).abs() < 0.004, "{ny}");
+        let restored = DropShelfPlacement::Normalized { x: nx, y: ny };
+        assert_eq!(
+            positioned_shelf_rect(work, 1.5, 4, 6, content_w, content_h, restored),
+            (x, y, width, height)
+        );
+    }
+}
+
+#[cfg(test)]
+mod flyout_geometry_tests {
+    use super::flyout_bottom_edge;
+    use windows::Win32::Foundation::RECT;
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn auto_hidden_bottom_taskbar_lifts_the_flyout_off_the_dock() {
+        // Auto-hide: Windows reports the full monitor as the work area while
+        // the docked taskbar still occupies the bottom 48 px.
+        let work = rect(0, 0, 1920, 1080);
+        let bar = rect(0, 1032, 1920, 1080);
+        assert_eq!(flyout_bottom_edge(work, Some(bar)), 1032);
+        // With a 12 px outer margin the flyout bottom sits 12 px above the
+        // dock, strictly above where the plain work-area clamp would put it.
+        let (_, height_dips) = super::flyout_size(super::TrayFlyoutKind::Rich);
+        let height = height_dips.round() as i32;
+        let top = flyout_bottom_edge(work, Some(bar)) - height - 12;
+        assert_eq!(top, 1080 - 48 - 12 - height);
+        assert!(top < work.bottom - height - 12);
+    }
+
+    #[test]
+    fn visible_bottom_taskbar_and_other_edges_keep_the_work_area_edge() {
+        let work = rect(0, 0, 1920, 1032);
+        let visible_bottom = rect(0, 1032, 1920, 1080);
+        assert_eq!(flyout_bottom_edge(work, Some(visible_bottom)), 1032);
+        // Top, left and right taskbars must not lift the bottom edge.
+        assert_eq!(flyout_bottom_edge(work, Some(rect(0, 0, 1920, 48))), 1032);
+        assert_eq!(flyout_bottom_edge(work, Some(rect(0, 0, 62, 1080))), 1032);
+        assert_eq!(
+            flyout_bottom_edge(work, Some(rect(1858, 0, 1920, 1080))),
+            1032
+        );
+        assert_eq!(flyout_bottom_edge(work, None), 1032);
     }
 }

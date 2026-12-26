@@ -118,6 +118,14 @@ impl Render for TrayPanelView {
     fn render(&mut self, _window: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
         use ui::lab;
 
+        if crate::tray::flyout_kind() == crate::tray::TrayFlyoutKind::Compact {
+            return crate::tray_menu::render_compact_menu(
+                self.root.clone(),
+                self.focus.clone(),
+                cx,
+            );
+        }
+
         let root = self.root.clone();
         let snapshot = root.read(cx).tray_snapshot();
         let p = ui::palette_for_window(cx.window_appearance());
@@ -168,7 +176,8 @@ impl Render for TrayPanelView {
             .child(refresh)
             .child(close);
 
-        // Dual-protocol radar; clicking a node opens the main radar page.
+        // Dual-protocol radar; clicking a node hides the flyout and picks
+        // files to send straight to that device.
         let ids: Vec<String> = snapshot.devices.iter().map(|d| d.id.clone()).collect();
         let nodes: Vec<ui::RadarNode<'_>> = snapshot
             .devices
@@ -187,9 +196,10 @@ impl Render for TrayPanelView {
             &nodes,
             210.,
             &p,
-            move |_id, _window, app| {
+            move |id, _window, app| {
+                let device_id = id.to_string();
                 crate::tray::hide_flyout_window();
-                radar_root.update(app, |root, cx| root.tray_open_radar(cx));
+                radar_root.update(app, |root, cx| root.tray_send_files_to(device_id, cx));
             },
             None,
         );
@@ -312,7 +322,9 @@ impl Render for TrayPanelView {
             .gap(px(2.))
             .children(clip_children);
 
-        // Footer: home on the left; quick-send, quit and settings on the right.
+        // Footer: home on the left, settings on the right. Sending starts by
+        // clicking a peer in the radar above; the shelf or main window keeps
+        // its own entry points.
         let home_root = self.root.clone();
         let settings_root = self.root.clone();
         let footer = div()
@@ -335,28 +347,6 @@ impl Render for TrayPanelView {
                 }),
             ))
             .child(div().flex_1())
-            .child(lab::flat_button(
-                SharedString::from("tray-quick-send"),
-                Some("icons/lab-send.svg"),
-                "手动快传",
-                p.muted(),
-                &p,
-                cx.listener(|_, _, _, _cx| {
-                    crate::tray::hide_flyout_window();
-                    crate::tray::request_shelf_show();
-                }),
-            ))
-            .child(lab::flat_button(
-                SharedString::from("tray-quit"),
-                None,
-                "退出",
-                p.muted(),
-                &p,
-                cx.listener(|_, _, _, cx| {
-                    crate::tray::hide_flyout_window();
-                    crate::request_quit(cx);
-                }),
-            ))
             .child(lab::icon_button(
                 SharedString::from("tray-settings"),
                 "icons/lab-settings.svg",
@@ -451,13 +441,14 @@ impl Render for TrayPanelView {
                     .bg(argb(p.design_stroke())),
             );
 
-        // Square, opaque surface: the native window has square DWM corners
-        // and no system titlebar, so the whole panel is visible edge to edge.
+        // The tray window has a transparent, composition-backed background;
+        // only this large-radius rounded surface and its border are painted.
         div()
             .track_focus(&self.focus)
             .size_full()
             .flex()
             .flex_col()
+            .rounded(px(crate::tray::FLYOUT_RADIUS))
             .bg(argb(p.card_fill()))
             .border_1()
             .border_color(argb(p.design_stroke()))
@@ -479,7 +470,8 @@ impl Render for TrayPanelView {
                     .gap(px(10.))
                     .px(px(16.))
                     .pb(px(16.))
-                    .pt(px(4.))
+                    // 16 px visual inset: 8 px drag handle + 8 px here.
+                    .pt(px(8.))
                     .child(header)
                     .child(
                         div()
@@ -496,6 +488,7 @@ impl Render for TrayPanelView {
                     )
                     .child(footer),
             )
+            .into_any_element()
     }
 }
 
