@@ -290,8 +290,12 @@ fn prepare_tray_window(window: &mut gpui::Window) {
     {
         let hwnd = windows::Win32::Foundation::HWND(raw.hwnd.get() as *mut core::ffi::c_void);
         // Keep Windows from superimposing a system corner mask over the
-        // flyout's own rounded surface (which has a different radius).
+        // flyout's own rounded surface (which has a different radius), and
+        // suppress the rectangular DWM non-client frame/shadow in the
+        // transparent corners outside the rounded surface — the same
+        // treatment as the floating send capsule.
         let _ = appearance::set_window_corner(hwnd, false);
+        let _ = appearance::disable_non_client_rendering(hwnd);
     }
 }
 
