@@ -8,8 +8,17 @@ MILocalConnect（原 MiConnectLite）的版本变更记录。格式参考 [Keep 
 
 ## [1.1.3] - 2026-12-28
 
+### Added
+
+- 同步 EveryDrop 的 LocalSend 设置功能：设备收藏（在设备列表收藏设备，收藏设备优先显示，并可作为自动接收筛选条件）、LocalSend 设备名称/型号/类型、监听端口、HTTPS 加密传输、接收前 PIN 码验证、完整性校验、发送时生成校验和、自动接收策略（每次确认 / 自动接收收藏设备 / 自动接收全部设备）、自动完成传输、保存传输记录以及仅自动保存收藏设备。
+- “刷新设备”现在会显示刷新结果反馈（搜索中 / 发现设备数 / 无结果提示），并强制重新发现设备；断连小米等设备后再次刷新可快速重新搜索到设备。
+
 ### Fixed
 
+- 修复手机 LocalSend 发送请求电脑无法接收的问题：改进接收请求的并发处理与自动接收状态更新，确保新请求及时响应并正确落盘。
+- 修复接收文件时不显示悬浮岛的问题：接收进度与结果现在会在悬浮岛中正常显示。
+- 菜单和主页的刷新都提供设备刷新结果反馈，不再静默刷新。
+- 优化断连后设备重新发现：刷新时重置发现状态并重新发起 mDNS 搜索，解决断连小米设备后再点击刷新很难搜索到设备的问题。
 - 修复长时间运行后托盘图标消失的问题：托盘线程首次注册失败时不再退出消息循环，改为定时重试；监听资源管理器的 `TaskbarCreated` 广播，在任务栏重启后自动重新注册图标；新增 30 秒健康检查，发现图标丢失时自动重新注册并写入日志。
 - 修复互传接收服务线程意外退出后一直无法连接的问题：后台检测到工作线程退出后会自动重启接收服务（1s→2s→4s→8s→16s→30s 退避），重新收到启动事件后重置退避计数；手动停止服务不会被自动重启。
 - 修复 `GetMessageW` 返回错误时托盘消息循环空转的问题。
@@ -17,10 +26,11 @@ MILocalConnect（原 MiConnectLite）的版本变更记录。格式参考 [Keep 
 ### 已知限制
 
 - 本次发布仅更新 Windows x86_64 客户端，macOS 端版本号仍为 0.3.0。
+- 本次直接上传 exe 文件（不再使用 zip 压缩包），下载后直接运行 `MILocalConnect-1.1.3-windows-x86_64.exe` 即可；如首次使用请放行防火墙 UDP/TCP 53317 端口（也可运行仓库中的 `tools/windows/setup-firewall.ps1`）。
 
 ### 下载
 
-- Windows 11（x86_64）：[MILocalConnect-1.1.3-windows-x86_64.zip](https://github.com/ShiShaojie1003/MILocalConnect/releases/download/v1.1.3/MILocalConnect-1.1.3-windows-x86_64.zip)
+- Windows 11（x86_64）：[MILocalConnect-1.1.3-windows-x86_64.exe](https://github.com/ShiShaojie1003/MILocalConnect/releases/download/v1.1.3/MILocalConnect-1.1.3-windows-x86_64.exe)
 - 校验文件：[SHA256SUMS.txt](https://github.com/ShiShaojie1003/MILocalConnect/releases/download/v1.1.3/SHA256SUMS.txt)
 
 ## [1.1.2] - 2026-12-25
