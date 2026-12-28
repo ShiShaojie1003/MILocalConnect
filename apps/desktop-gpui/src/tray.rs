@@ -335,7 +335,7 @@ pub const FLYOUT_RADIUS: f32 = 24.0;
 pub const FLYOUT_SCALE: f32 = 0.6;
 /// Compact two-action tray menu dimensions in DIPs.
 pub const COMPACT_FLYOUT_W: f32 = 236.0 * FLYOUT_SCALE;
-pub const COMPACT_FLYOUT_H: f32 = 136.0 * FLYOUT_SCALE;
+pub const COMPACT_FLYOUT_H: f32 = 236.0 * FLYOUT_SCALE;
 /// Corner radius of the compact tray menu, proportionally larger than the
 /// rich flyout because its surface is scaled down to 60%.
 pub const COMPACT_FLYOUT_RADIUS: f32 = 18.0;

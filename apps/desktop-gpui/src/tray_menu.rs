@@ -53,13 +53,42 @@ fn tray_menu_item(
         .into_any_element()
 }
 
-/// Right-click surface: only restore the main window or quit the resident app.
+/// Right-click surface: restore the main window, refresh nearby devices, or
+/// quit the resident app. The refresh result stays visible inline.
 pub(crate) fn render_compact_menu(
     root: Entity<RootView>,
     focus: gpui::FocusHandle,
     cx: &mut App,
 ) -> gpui::AnyElement {
     let p = ui::palette_for_window(cx.window_appearance());
+    let snapshot = root.read(cx).tray_snapshot();
+    let refresh_root = root.clone();
+    let refresh = tray_menu_item(
+        "tray-menu-refresh",
+        "icons/lab-refresh.svg",
+        if snapshot.refreshing {
+            "正在刷新设备…"
+        } else {
+            "刷新设备"
+        },
+        p.text,
+        &p,
+        move |_, _, app| {
+            refresh_root.update(app, |root, cx| root.tray_refresh(cx));
+        },
+    );
+    let refresh_result = snapshot.refresh_text.map(|text| {
+        div()
+            .id("tray-menu-refresh-result")
+            .debug_selector(|| "tray-menu-refresh-result".into())
+            .w_full()
+            .px(menu_px(10.))
+            .text_size(menu_px(12.))
+            .line_height(menu_px(16.))
+            .text_color(argb(p.muted()))
+            .child(text)
+            .into_any_element()
+    });
     let open_root = root.clone();
     let open_main = tray_menu_item(
         "tray-menu-open",
@@ -128,6 +157,8 @@ pub(crate) fn render_compact_menu(
         )
         .child(div().w_full().h(menu_px(1.)).bg(argb(p.divider)))
         .child(open_main)
+        .child(refresh)
+        .children(refresh_result)
         .child(quit)
         .into_any_element()
 }

@@ -105,6 +105,81 @@ impl DropShelfPosition {
 
 /// Minimum allowed bottom lift offset in DIPs.
 pub const MIN_DROP_SHELF_OFFSET: u16 = 0;
+/// Default LocalSend TCP port (multicast discovery always uses 53317).
+pub const DEFAULT_LOCALSEND_PORT: u16 = 53317;
+/// Maximum number of persisted transfer history entries.
+pub const MAX_HISTORY: usize = 80;
+
+/// A device pinned by the user: sorted first in the radar and used by the
+/// LocalSend "only auto-save favorites" policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FavoriteDevice {
+    /// Stable identity: LocalSend fingerprint, `ip:<ip>:<port>` fallback, or
+    /// the Xiaomi device id for phones.
+    pub id: String,
+    /// `localsend` or `xiaomi`.
+    pub protocol: String,
+    /// Display name captured when favorited.
+    pub alias: String,
+    /// Last known IPv4 address.
+    pub ip: String,
+    /// Last known service port.
+    pub port: u16,
+    /// Unix milliseconds when the device was favorited.
+    pub added_ms: i64,
+}
+
+impl Default for FavoriteDevice {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            protocol: "localsend".to_owned(),
+            alias: String::new(),
+            ip: String::new(),
+            port: DEFAULT_LOCALSEND_PORT,
+            added_ms: 0,
+        }
+    }
+}
+
+/// One persisted transfer history row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HistoryEntry {
+    /// `inbound` or `outbound`.
+    pub direction: String,
+    /// File name shown in the list.
+    pub name: String,
+    /// Size in bytes.
+    pub size: u64,
+    /// Peer caption, e.g. `Pixel · LocalSend`.
+    pub peer: String,
+    /// Local path of the received file or the first sent file.
+    pub path: Option<String>,
+    /// Unix milliseconds of completion.
+    pub at_ms: i64,
+}
+
+impl Default for HistoryEntry {
+    fn default() -> Self {
+        Self {
+            direction: "inbound".to_owned(),
+            name: String::new(),
+            size: 0,
+            peer: String::new(),
+            path: None,
+            at_ms: 0,
+        }
+    }
+}
+
+/// Current Unix time in milliseconds.
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
+}
 /// Maximum allowed bottom lift offset in DIPs.
 pub const MAX_DROP_SHELF_OFFSET: u16 = 400;
 /// Default bottom lift offset in DIPs.
@@ -208,6 +283,51 @@ pub struct Settings {
     /// Unix timestamp (seconds) of the last automatic GitHub release check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_update_check_unix: Option<u64>,
+    /// LocalSend alias; empty falls back to `device_name`.
+    #[serde(default)]
+    pub localsend_alias: String,
+    /// LocalSend device model advertised to peers.
+    #[serde(default = "default_localsend_model")]
+    pub localsend_device_model: String,
+    /// LocalSend device type: `mobile`, `desktop`, `web` or `headless`.
+    #[serde(default = "default_localsend_type")]
+    pub localsend_device_type: String,
+    /// LocalSend TCP port (0 picks an ephemeral port; multicast stays on 53317).
+    #[serde(default = "default_localsend_port")]
+    pub localsend_port: u16,
+    /// Advertise HTTPS to LocalSend peers (off = plain HTTP).
+    #[serde(default = "default_true")]
+    pub localsend_encrypt: bool,
+    /// Whether incoming requests require the PIN below.
+    #[serde(default)]
+    pub localsend_pin_enabled: bool,
+    /// 4-8 digit receive PIN.
+    #[serde(default)]
+    pub localsend_pin: String,
+    /// Quick Save: automatically accept incoming requests.
+    #[serde(default)]
+    pub localsend_auto_save: bool,
+    /// With Quick Save on, only auto-accept favorited senders.
+    #[serde(default)]
+    pub localsend_auto_save_favorites_only: bool,
+    /// Automatically dismiss the receive prompt when a transfer ends.
+    #[serde(default)]
+    pub localsend_auto_finish: bool,
+    /// Verify SHA-256 checksums of incoming files when provided.
+    #[serde(default = "default_true")]
+    pub localsend_verify_checksums: bool,
+    /// Persist transfer history rows.
+    #[serde(default = "default_true")]
+    pub localsend_save_history: bool,
+    /// Send SHA-256 checksums for outgoing files.
+    #[serde(default)]
+    pub localsend_create_checksums: bool,
+    /// Favorited devices (LocalSend and Xiaomi).
+    #[serde(default)]
+    pub favorites: Vec<FavoriteDevice>,
+    /// Persisted transfer history, newest first.
+    #[serde(default)]
+    pub transfer_history: Vec<HistoryEntry>,
 }
 
 const fn default_true() -> bool {
@@ -216,6 +336,18 @@ const fn default_true() -> bool {
 
 const fn default_sidebar_width() -> u16 {
     228
+}
+
+const fn default_localsend_port() -> u16 {
+    DEFAULT_LOCALSEND_PORT
+}
+
+fn default_localsend_model() -> String {
+    "Windows".to_owned()
+}
+
+fn default_localsend_type() -> String {
+    "desktop".to_owned()
 }
 
 const fn is_true(value: &bool) -> bool {
@@ -279,6 +411,21 @@ impl Default for Settings {
             mirror_wheel_pixels_per_line: mc_mirror::input::DEFAULT_WHEEL_SWIPE_PIXELS_PER_LINE,
             windows_hello_unlock: true,
             last_update_check_unix: None,
+            localsend_alias: String::new(),
+            localsend_device_model: default_localsend_model(),
+            localsend_device_type: default_localsend_type(),
+            localsend_port: DEFAULT_LOCALSEND_PORT,
+            localsend_encrypt: true,
+            localsend_pin_enabled: false,
+            localsend_pin: String::new(),
+            localsend_auto_save: false,
+            localsend_auto_save_favorites_only: false,
+            localsend_auto_finish: false,
+            localsend_verify_checksums: true,
+            localsend_save_history: true,
+            localsend_create_checksums: false,
+            favorites: Vec::new(),
+            transfer_history: Vec::new(),
         }
     }
 }
@@ -334,6 +481,57 @@ impl Settings {
         self.inbox_dir
             .as_ref()
             .map_or_else(Self::default_inbox_dir, PathBuf::from)
+    }
+
+    /// Effective LocalSend alias: explicit alias or the shared device name.
+    #[must_use]
+    pub fn localsend_device_name(&self) -> String {
+        let alias = self.localsend_alias.trim();
+        if alias.is_empty() {
+            self.device_name.clone()
+        } else {
+            alias.to_owned()
+        }
+    }
+
+    /// Effective receive PIN (`None` unless enabled with 4-8 ASCII digits).
+    #[must_use]
+    pub fn localsend_pin(&self) -> Option<String> {
+        let pin = self.localsend_pin.trim();
+        (self.localsend_pin_enabled
+            && (4..=8).contains(&pin.len())
+            && pin.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| pin.to_owned())
+    }
+
+    /// Whether `id` is favorited.
+    #[must_use]
+    pub fn is_favorite(&self, id: &str) -> bool {
+        self.favorites.iter().any(|favorite| favorite.id == id)
+    }
+
+    /// Adds or removes a favorite; returns whether it is now favorited.
+    pub fn toggle_favorite(&mut self, favorite: FavoriteDevice) -> bool {
+        if let Some(index) = self
+            .favorites
+            .iter()
+            .position(|existing| existing.id == favorite.id)
+        {
+            self.favorites.remove(index);
+            false
+        } else {
+            self.favorites.push(favorite);
+            true
+        }
+    }
+
+    /// Appends a transfer history row, honoring `localsend_save_history`.
+    pub fn record_history(&mut self, entry: HistoryEntry) {
+        if !self.localsend_save_history {
+            return;
+        }
+        self.transfer_history.insert(0, entry);
+        self.transfer_history.truncate(MAX_HISTORY);
     }
 
     /// Effective mouse-wheel travel per line, clamped to the Settings range.

@@ -620,6 +620,13 @@ pub fn disable_service_for_screenshots() {
     SERVICE_ENABLED.store(false, Ordering::SeqCst);
 }
 
+/// How long a manual refresh listens for LocalSend `announce` responses.
+const REFRESH_LOCALSEND_WINDOW: Duration = Duration::from_millis(3500);
+/// Overall deadline for a manual refresh before it reports a timeout.
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(14);
+/// Deadline after which the UI stops waiting for a Xiaomi discovery round.
+const DISCOVERY_WATCHDOG: Duration = Duration::from_secs(12);
+
 /// Panel view model.
 pub struct RootView {
     appearance: gpui::WindowAppearance,
@@ -676,6 +683,29 @@ pub struct RootView {
     strict_peer_refresh: bool,
     /// Next periodic peer refresh while clipboard/notification sync is enabled.
     next_mesh_discovery_at: Option<Instant>,
+    /// When the running Xiaomi discovery round started, for the UI watchdog.
+    discovering_since: Option<Instant>,
+    /// Visible outcome of the latest manual「刷新设备」request, shown next to
+    /// every refresh entry point (radar toolbar, diagnostics, tray flyout and
+    /// compact tray menu).
+    refresh_feedback: Option<String>,
+    /// A manual refresh is waiting for discovery results.
+    refresh_in_flight: bool,
+    /// When the active manual refresh was requested (watchdog deadline).
+    refresh_started_at: Option<Instant>,
+    /// A manual refresh was clicked while a Xiaomi round was already running;
+    /// the strict round starts as soon as that round reports back.
+    refresh_pending_xiaomi: bool,
+    /// Xiaomi discovery is part of the active manual refresh.
+    refresh_waits_xiaomi: bool,
+    /// Finished Xiaomi part of the active manual refresh: nearby count.
+    refresh_xiaomi_count: Option<usize>,
+    /// LocalSend announcement is part of the active manual refresh.
+    refresh_waits_localsend: bool,
+    /// LocalSend announce window: start time and ids heard inside it.
+    refresh_localsend: Option<(Instant, Vec<String>)>,
+    /// Finished LocalSend part of the active manual refresh: heard count.
+    refresh_localsend_count: Option<usize>,
     /// Whether the receiver should be running. Set when the user or autostart
     /// brings it up and cleared only by an explicit stop, so a worker that
     /// vanishes unexpectedly is restarted without resurrecting a user stop.
@@ -785,6 +815,12 @@ pub struct RootView {
     mirror_volume_input: Entity<TextInput>,
     /// Mouse-wheel pixels-per-line input in Settings.
     mirror_wheel_input: Entity<TextInput>,
+    /// LocalSend device alias input in Settings.
+    localsend_alias_input: Entity<TextInput>,
+    /// LocalSend listen port input in Settings.
+    localsend_port_input: Entity<TextInput>,
+    /// LocalSend optional PIN input in Settings.
+    localsend_pin_input: Entity<TextInput>,
     /// Manual `IP:port` input shared by the Share & Clipboard pages.
     manual_addr_input: Entity<TextInput>,
     /// Whether a manual address probe should also connect the clipboard mesh on success.
@@ -807,6 +843,9 @@ pub struct RootView {
     /// Whether the rich tray panel's manual quick-send opened the shelf. This
     /// is an explicit user action, so an empty picker stays up until closed.
     shelf_manual_open: bool,
+    /// Whether the shelf is currently presenting an incoming LocalSend
+    /// request / receive progress. Driven by `tick_shelf` from session state.
+    shelf_receive_shown: bool,
     /// When to auto-hide the shelf (after drag release or a started send).
     shelf_hide_at: Option<Instant>,
     /// Outbound send request id submitted by the shelf, if still in flight.
@@ -898,7 +937,43 @@ impl RootView {
             devices,
             connected,
             clipboard,
+            refresh_text: self.refresh_feedback.clone(),
+            refreshing: self.refresh_in_flight,
         }
+    }
+
+    /// Whether the active manual refresh has heard back from every protocol
+    /// it asked.
+    fn refresh_ready(&self) -> bool {
+        self.refresh_in_flight
+            && (!self.refresh_waits_xiaomi || self.refresh_xiaomi_count.is_some())
+            && (!self.refresh_waits_localsend || self.refresh_localsend_count.is_some())
+    }
+
+    /// Settles the active manual refresh and returns the visible result line.
+    fn complete_refresh(&mut self, timed_out: bool) -> String {
+        let xiaomi = self.refresh_xiaomi_count.unwrap_or(0);
+        let localsend = self.refresh_localsend_count.unwrap_or(0);
+        let total = xiaomi + localsend;
+        let message = if timed_out {
+            format!(
+                "刷新超时：已发现 {total} 台设备（小米 {xiaomi} · LocalSend {localsend}），请确认手机与电脑在同一局域网"
+            )
+        } else if total == 0 {
+            "刷新完成：未发现附近设备（请确认手机与电脑在同一局域网，且接收服务已启动）".to_owned()
+        } else {
+            format!("刷新完成：发现 {total} 台设备（小米 {xiaomi} · LocalSend {localsend}）")
+        };
+        self.refresh_in_flight = false;
+        self.refresh_started_at = None;
+        self.refresh_pending_xiaomi = false;
+        self.refresh_waits_xiaomi = false;
+        self.refresh_waits_localsend = false;
+        self.refresh_xiaomi_count = None;
+        self.refresh_localsend_count = None;
+        self.refresh_localsend = None;
+        self.refresh_feedback = Some(message.clone());
+        message
     }
 
     /// Starts mirror for a Xiaomi device selected in the tray flyout.
@@ -960,30 +1035,60 @@ impl RootView {
     ///
     /// Shared by every refresh entry point: the radar page, Settings →
     /// Diagnostics and the tray flyout header, so one click always asks both
-    /// stacks for nearby devices.
+    /// stacks for nearby devices and always reports a visible result.
     pub(crate) fn refresh_all_protocols(&mut self, cx: &mut Context<Self>) -> bool {
-        let mut any = false;
-        if self.service.is_running() && !self.discovering && self.service.discover_strict() {
-            self.strict_peer_refresh = true;
-            self.discovering = true;
-            any = true;
-        }
-        if self.localsend.refresh() {
-            any = true;
-        }
-        if any {
-            if self.localsend.is_running() {
-                self.push_log(LogEntry::info("正在广播查找附近的 LocalSend / 小米设备…"));
-            } else {
-                self.push_log(LogEntry::info("正在广播查找附近的小米设备…"));
-            }
-        } else {
+        let xiaomi_running = self.service.is_running();
+        let localsend_running = self.localsend.is_running();
+        if !xiaomi_running && !localsend_running {
+            self.refresh_feedback = Some("未刷新：请先启动小米接收服务或 LocalSend 协议".to_owned());
             self.banner = Some(Banner::error(
                 "请先启动小米接收服务或 LocalSend 协议，再刷新设备",
             ));
+            cx.notify();
+            return false;
         }
+        let now = Instant::now();
+        let mut xiaomi_started = false;
+        let mut xiaomi_queued = false;
+        if xiaomi_running {
+            if !self.discovering && self.service.discover_strict() {
+                self.strict_peer_refresh = true;
+                self.discovering = true;
+                self.discovering_since = Some(now);
+                xiaomi_started = true;
+            } else {
+                // Never silently drop the click while a round is in flight:
+                // queue a strict round that starts when it reports back.
+                self.refresh_pending_xiaomi = true;
+                xiaomi_queued = true;
+            }
+        }
+        let localsend_started = self.localsend.refresh();
+        self.refresh_waits_xiaomi = xiaomi_started || xiaomi_queued;
+        self.refresh_waits_localsend = localsend_started;
+        self.refresh_xiaomi_count = None;
+        self.refresh_localsend_count = None;
+        if localsend_started {
+            self.refresh_localsend = Some((now, Vec::new()));
+        } else {
+            self.refresh_localsend = None;
+        }
+        self.refresh_in_flight = true;
+        self.refresh_started_at = Some(now);
+        self.refresh_feedback = Some(if xiaomi_queued && !xiaomi_started {
+            "正在刷新设备…（等待本轮设备发现结束后重新查找）".to_owned()
+        } else {
+            "正在刷新设备…".to_owned()
+        });
+        let included_xiaomi = xiaomi_started || xiaomi_queued;
+        self.push_log(LogEntry::info(match (included_xiaomi, localsend_started) {
+            (true, true) => "正在广播查找附近的 LocalSend / 小米设备…",
+            (true, false) => "正在广播查找附近的小米设备…",
+            (false, true) => "正在广播查找附近的 LocalSend 设备…",
+            (false, false) => "正在刷新设备…",
+        }));
         cx.notify();
-        any
+        true
     }
 
     /// Refreshes both discovery protocols from the tray flyout header.
@@ -1231,6 +1336,48 @@ impl RootView {
             },
         )
         .detach();
+        let localsend_alias_input = cx.new(|cx| {
+            TextInput::new(
+                "settings-localsend-alias-input",
+                settings.localsend_alias.clone(),
+                "留空则使用本机广播名称",
+                cx,
+            )
+        });
+        cx.subscribe(&localsend_alias_input, |this, _, event: &TextInputEvent, cx| {
+            if let TextInputEvent::Submitted(raw) = event {
+                this.apply_localsend_alias(raw.clone(), cx);
+            }
+        })
+        .detach();
+        let localsend_port_input = cx.new(|cx| {
+            TextInput::new(
+                "settings-localsend-port-input",
+                settings.localsend_port.to_string(),
+                "1024–65535",
+                cx,
+            )
+        });
+        cx.subscribe(&localsend_port_input, |this, _, event: &TextInputEvent, cx| {
+            if let TextInputEvent::Submitted(raw) = event {
+                this.apply_localsend_port(raw.clone(), cx);
+            }
+        })
+        .detach();
+        let localsend_pin_input = cx.new(|cx| {
+            TextInput::new(
+                "settings-localsend-pin-input",
+                settings.localsend_pin.clone(),
+                "4–8 位数字，留空表示不设 PIN",
+                cx,
+            )
+        });
+        cx.subscribe(&localsend_pin_input, |this, _, event: &TextInputEvent, cx| {
+            if let TextInputEvent::Submitted(raw) = event {
+                this.apply_localsend_pin(raw.clone(), cx);
+            }
+        })
+        .detach();
 
         let mirror_default_volume = Arc::new(AtomicU32::new(volume.to_bits()));
         let view = Self {
@@ -1266,6 +1413,16 @@ impl RootView {
             discovering: false,
             strict_peer_refresh: false,
             next_mesh_discovery_at: None,
+            discovering_since: None,
+            refresh_feedback: None,
+            refresh_in_flight: false,
+            refresh_started_at: None,
+            refresh_pending_xiaomi: false,
+            refresh_waits_xiaomi: false,
+            refresh_xiaomi_count: None,
+            refresh_waits_localsend: false,
+            refresh_localsend: None,
+            refresh_localsend_count: None,
             receiver_desired: false,
             receiver_down: false,
             receiver_restart_at: None,
@@ -1306,6 +1463,9 @@ impl RootView {
             device_name_input,
             mirror_volume_input,
             mirror_wheel_input,
+            localsend_alias_input,
+            localsend_port_input,
+            localsend_pin_input,
             manual_addr_input,
             manual_probe_connect_mesh: false,
             scroll_handles: std::cell::RefCell::new(std::collections::HashMap::new()),
@@ -1317,6 +1477,7 @@ impl RootView {
             shelf_visible: false,
             shelf_placement_editing: false,
             shelf_manual_open: false,
+            shelf_receive_shown: false,
             shelf_hide_at: None,
             shelf_task: None,
             shelf_outcome: None,
@@ -1435,6 +1596,9 @@ impl RootView {
 
     /// Current shelf phase derived from real staging and service events.
     pub(crate) fn shelf_phase(&self) -> crate::drop_shelf::ShelfPhase {
+        if self.shelf_receive_session().is_some() {
+            return crate::drop_shelf::ShelfPhase::Receiving;
+        }
         let drag = self.shelf_drag_over || crate::tray::drag_hot_active();
         crate::drop_shelf::shelf_phase(
             self.shelf_files.len(),
@@ -1450,10 +1614,68 @@ impl RootView {
         self.shelf_visible
             && self.shelf_files.is_empty()
             && !self.shelf_sending()
+            && self.shelf_receive_session().is_none()
             && self.shelf_outcome.is_none()
             && !self.shelf_manual_open
             && !hot_active
             && !self.shelf_drag_over
+    }
+
+    /// The LocalSend receive session currently presented on the shelf:
+    /// a pending request waiting for confirmation or an active transfer.
+    pub(crate) fn shelf_receive_session(&self) -> Option<mc_localsend::server::SessionSnapshot> {
+        self.localsend
+            .sessions
+            .iter()
+            .find(|session| session.state == "pending" || session.state == "active")
+            .cloned()
+    }
+
+    /// Progress `(received, total)` of the shelf's active receive session.
+    pub(crate) fn shelf_receive_progress(&self) -> Option<(u64, u64)> {
+        let session = self.shelf_receive_session()?;
+        Some((session.received_bytes, session.total_size))
+    }
+
+    /// Whether the shelf is presenting a receive.
+    pub(crate) fn shelf_receiving(&self) -> bool {
+        self.shelf_receive_session().is_some()
+    }
+
+    /// Accepts the pending request shown on the shelf.
+    pub(crate) fn shelf_accept_receive(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        if self.localsend.accept(session_id) {
+            self.push_log(LogEntry::info("已接受 LocalSend 接收请求"));
+            self.banner = Some(Banner::transient("正在接收文件", "已接受传输请求，正在保存"));
+        }
+        cx.notify();
+    }
+
+    /// Declines the pending request shown on the shelf.
+    pub(crate) fn shelf_decline_receive(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        if self.localsend.decline(session_id) {
+            self.push_log(LogEntry::warn("已拒绝 LocalSend 接收请求"));
+            self.shelf_receive_shown = false;
+            self.shelf_manual_open = false;
+            self.shelf_outcome = None;
+            self.shelf_hide_at = Some(Instant::now() + Duration::from_millis(260));
+        }
+        cx.notify();
+    }
+
+    /// Closes the receive island once a session reached its terminal state.
+    fn finish_localsend_receive_island(&mut self, session: &mc_localsend::server::SessionSnapshot) {
+        self.shelf_receive_shown = false;
+        self.shelf_manual_open = false;
+        if self.settings.localsend_auto_finish {
+            self.shelf_outcome = None;
+            self.shelf_hide_at = Some(Instant::now());
+        } else if self.shelf_visible {
+            self.shelf_outcome = Some(crate::drop_shelf::ShelfOutcome::Done {
+                summary: format!("已接收 {} 个文件", session.files.len()),
+            });
+            self.shelf_hide_at = Some(Instant::now() + Duration::from_millis(3200));
+        }
     }
 
     /// Transient hint shown while sending or after a rejected drop.
@@ -1950,6 +2172,27 @@ impl RootView {
             self.show_shelf_at_anchor(cx);
             changed = true;
         }
+        // Incoming LocalSend requests / active receives surface on the island
+        // even when the shelf was hidden: the phone is pushing while the panel
+        // is usually closed. A running outgoing send keeps the shelf until it
+        // finishes, then the receive takes over.
+        let receiving = self.shelf_receive_session().is_some();
+        if receiving && !self.shelf_receive_shown && !self.shelf_sending() {
+            self.shelf_receive_shown = true;
+            self.shelf_clear_state();
+            self.shelf_manual_open = true;
+            self.show_shelf_at_anchor(cx);
+            if self.peers.is_empty() && !self.discovering && self.service.discover() {
+                self.discovering = true;
+            }
+            changed = true;
+        }
+        if !receiving && self.shelf_receive_shown {
+            self.shelf_receive_shown = false;
+            self.shelf_manual_open = false;
+            self.shelf_hide_at = Some(Instant::now() + Duration::from_millis(200));
+            changed = true;
+        }
         if crate::shelf_drag_out::take_completed() {
             // Explorer (or another OLE target) accepted the staged files.
             // Dismiss the island and restore its initial empty state.
@@ -2298,6 +2541,80 @@ impl RootView {
         cx.notify();
     }
 
+    /// Saves the dedicated LocalSend device alias and restarts the protocol.
+    fn apply_localsend_alias(&mut self, raw: String, cx: &mut Context<Self>) {
+        let trimmed = raw.trim().to_owned();
+        if trimmed == self.settings.localsend_alias {
+            return;
+        }
+        self.settings.localsend_alias = trimmed;
+        self.settings.save();
+        let effective = self.settings.localsend_device_name();
+        self.push_log(LogEntry::success(format!(
+            "LocalSend 设备名称已更新为「{effective}」"
+        )));
+        self.banner = Some(Banner::transient(
+            "已保存 LocalSend 名称",
+            format!("LocalSend 将以「{effective}」广播"),
+        ));
+        self.restart_localsend();
+        cx.notify();
+    }
+
+    /// Validates and saves the LocalSend listen port, then restarts it.
+    fn apply_localsend_port(&mut self, raw: String, cx: &mut Context<Self>) {
+        let parsed = raw.trim().parse::<u16>();
+        let port = parsed.ok().filter(|port| *port >= 1024);
+        let Some(port) = port else {
+            self.banner = Some(Banner::error("LocalSend 端口需为 1024–65535 的整数"));
+            self.localsend_port_input.update(cx, |input, cx| {
+                input.set_text(self.settings.localsend_port.to_string(), cx);
+            });
+            cx.notify();
+            return;
+        };
+        if port == self.settings.localsend_port {
+            return;
+        }
+        self.settings.localsend_port = port;
+        self.settings.save();
+        self.push_log(LogEntry::success(format!("LocalSend 端口已改为 {port}")));
+        self.restart_localsend();
+        cx.notify();
+    }
+
+    /// Validates and saves the optional LocalSend PIN (4–8 digits).
+    fn apply_localsend_pin(&mut self, raw: String, cx: &mut Context<Self>) {
+        let pin = raw.trim().to_owned();
+        if !pin.is_empty()
+            && (!(4..=8).contains(&pin.len()) || !pin.chars().all(|c| c.is_ascii_digit()))
+        {
+            self.banner = Some(Banner::error("LocalSend PIN 需为 4–8 位数字，或留空关闭"));
+            self.localsend_pin_input.update(cx, |input, cx| {
+                input.set_text(self.settings.localsend_pin.clone(), cx);
+            });
+            cx.notify();
+            return;
+        }
+        if pin == self.settings.localsend_pin {
+            return;
+        }
+        self.settings.localsend_pin = pin;
+        self.settings.localsend_pin_enabled = if self.settings.localsend_pin.is_empty() {
+            false
+        } else {
+            true
+        };
+        self.settings.save();
+        self.sync_localsend_policy();
+        self.push_log(LogEntry::info(if self.settings.localsend_pin_enabled {
+            "LocalSend PIN 已设置"
+        } else {
+            "LocalSend PIN 已清除"
+        }));
+        cx.notify();
+    }
+
     /// Probes a manually entered `IP:port` peer address and adds it to the device list.
     fn probe_manual_addr(&mut self, raw: String, connect_mesh: bool, cx: &mut Context<Self>) {
         let trimmed = raw.trim().to_owned();
@@ -2336,14 +2653,30 @@ impl RootView {
         if self.localsend.is_running() {
             return true;
         }
-        match self.localsend.start(
-            &self.settings.device_name,
-            self.settings.inbox_dir(),
-            Self::localsend_data_dir(),
-        ) {
+        let config = mc_localsend::LocalSendConfig {
+            device_name: self.settings.localsend_device_name(),
+            device_model: self.settings.localsend_device_model.clone(),
+            device_type: self.settings.localsend_device_type.clone(),
+            inbox_dir: self.settings.inbox_dir(),
+            data_dir: Self::localsend_data_dir(),
+            port: self.settings.localsend_port,
+            discovery: true,
+            encrypt: self.settings.localsend_encrypt,
+            pin: self.settings.localsend_pin(),
+            verify_checksums: self.settings.localsend_verify_checksums,
+            create_checksums: self.settings.localsend_create_checksums,
+            auto_accept: None,
+        };
+        match self.localsend.start(&config) {
             Ok(port) => {
+                self.sync_localsend_policy();
+                let scheme = if self.settings.localsend_encrypt {
+                    "HTTPS"
+                } else {
+                    "HTTP"
+                };
                 self.push_log(LogEntry::success(format!(
-                    "LocalSend 协议已启动，HTTPS 端口 {port}"
+                    "LocalSend 协议已启动，{scheme} 端口 {port}"
                 )));
                 true
             }
@@ -2354,6 +2687,126 @@ impl RootView {
                 false
             }
         }
+    }
+
+    /// Pushes the quick-save / PIN / checksum / inbox policy into the running
+    /// LocalSend receiver. Identity settings (alias, model, type, port, HTTPS)
+    /// require [`Self::restart_localsend`] instead.
+    fn sync_localsend_policy(&mut self) {
+        let mut favorites = std::collections::HashSet::new();
+        for favorite in &self.settings.favorites {
+            if favorite.protocol != "localsend" {
+                continue;
+            }
+            let id = favorite.id.trim();
+            if id.is_empty() {
+                continue;
+            }
+            if id.starts_with("ip:") {
+                favorites.insert(id.to_owned());
+            } else {
+                favorites.insert(id.to_ascii_uppercase());
+                if !favorite.ip.is_empty() {
+                    favorites.insert(crate::localsend::ip_match_key(&favorite.ip, favorite.port));
+                }
+            }
+        }
+        self.localsend
+            .set_policy(crate::localsend::AutoAcceptPolicy {
+                auto_save: self.settings.localsend_auto_save,
+                favorites_only: self.settings.localsend_auto_save_favorites_only,
+                favorites,
+            });
+        self.localsend.set_pin(self.settings.localsend_pin());
+        self.localsend
+            .set_verify_checksums(self.settings.localsend_verify_checksums);
+        self.localsend
+            .set_create_checksums(self.settings.localsend_create_checksums);
+        self.localsend.set_inbox_dir(self.settings.inbox_dir());
+    }
+
+    /// Stable favorite id for a LocalSend peer: the uppercase fingerprint,
+    /// falling back to the normalized `ip:<ip>:<port>` key.
+    fn localsend_favorite_id(peer: &crate::localsend::Peer) -> String {
+        let fingerprint = peer.device.info.fingerprint.trim();
+        if fingerprint.is_empty() {
+            crate::localsend::ip_match_key(&peer.device.ip, peer.device.port)
+        } else {
+            fingerprint.to_ascii_uppercase()
+        }
+    }
+
+    /// Favorites or unfavorites a discovered LocalSend peer, persists the
+    /// change and pushes the updated Quick Save policy into the receiver.
+    fn toggle_favorite_local(&mut self, peer: &crate::localsend::Peer) {
+        let id = Self::localsend_favorite_id(peer);
+        let alias = peer.name().to_owned();
+        let favorite = crate::settings::FavoriteDevice {
+            id,
+            protocol: "localsend".to_owned(),
+            alias: alias.clone(),
+            ip: crate::localsend::normalize_ip(&peer.device.ip),
+            port: peer.device.port,
+            added_ms: crate::settings::now_ms(),
+        };
+        let added = self.settings.toggle_favorite(favorite);
+        self.settings.save();
+        self.sync_localsend_policy();
+        if added {
+            self.push_log(LogEntry::success(format!("已收藏设备：{alias}")));
+            self.banner = Some(Banner::transient("LocalSend", format!("已收藏设备：{alias}")));
+        } else {
+            self.push_log(LogEntry::info(format!("已取消收藏：{alias}")));
+            self.banner = Some(Banner::transient("LocalSend", format!("已取消收藏：{alias}")));
+        }
+    }
+
+    /// Removes a favorite by id and pushes the updated policy.
+    fn remove_favorite_device(&mut self, favorite: &crate::settings::FavoriteDevice) {
+        self.settings
+            .favorites
+            .retain(|existing| existing.id != favorite.id);
+        self.settings.save();
+        self.sync_localsend_policy();
+        self.push_log(LogEntry::info(format!("已取消收藏：{}", favorite.alias)));
+        self.banner = Some(Banner::transient(
+            "LocalSend",
+            format!("已取消收藏：{}", favorite.alias),
+        ));
+    }
+
+    /// Restarts LocalSend after identity settings changed (keeps discovery
+    /// and re-applies the policy).
+    fn restart_localsend(&mut self) {
+        if !self.settings.localsend {
+            return;
+        }
+        self.stop_localsend();
+        let _ = self.start_localsend();
+    }
+
+    /// Appends a row to the persisted transfer history when the user enabled
+    /// "保存传输记录".
+    fn record_transfer_history(
+        &mut self,
+        direction: &str,
+        name: &str,
+        size: u64,
+        peer: &str,
+        path: Option<String>,
+    ) {
+        if !self.settings.localsend_save_history {
+            return;
+        }
+        self.settings.record_history(crate::settings::HistoryEntry {
+            direction: direction.to_owned(),
+            name: name.to_owned(),
+            size,
+            peer: peer.to_owned(),
+            path,
+            at_ms: crate::settings::now_ms(),
+        });
+        self.settings.save();
     }
 
     /// Stops the LocalSend receiver and discovery workers.
@@ -2462,6 +2915,12 @@ impl RootView {
             changed = true;
             match event {
                 LocalSendEvent::Discovered(device) => {
+                    if let Some((_, keys)) = self.refresh_localsend.as_mut() {
+                        let key = device.key();
+                        if !keys.contains(&key) {
+                            keys.push(key);
+                        }
+                    }
                     self.push_log(LogEntry::info(format!(
                         "发现 LocalSend 设备：{}（{}:{}）",
                         device.info.alias, device.ip, device.port
@@ -2469,20 +2928,40 @@ impl RootView {
                 }
                 LocalSendEvent::Incoming(session) => {
                     let count = session.files.len();
-                    self.push_log(LogEntry::info(format!(
-                        "收到来自 {} 的 LocalSend 传输请求（{count} 个文件），等待确认",
-                        session.sender.alias
-                    )));
-                    self.banner = Some(Banner::transient(
-                        "收到文件传输请求",
-                        format!(
-                            "{} 想要发送 {count} 个文件，请到「文件传输」页接受或拒绝",
+                    let auto = self.localsend.policy().auto_save
+                        && self.localsend.policy().accepts(&session.sender);
+                    if auto {
+                        self.push_log(LogEntry::info(format!(
+                            "已自动接受来自 {} 的 LocalSend 传输请求（{count} 个文件）",
                             session.sender.alias
-                        ),
+                        )));
+                    } else {
+                        self.push_log(LogEntry::info(format!(
+                            "收到来自 {} 的 LocalSend 传输请求（{count} 个文件），等待确认",
+                            session.sender.alias
+                        )));
+                    }
+                    self.banner = Some(Banner::transient(
+                        if auto {
+                            "正在接收文件"
+                        } else {
+                            "收到文件传输请求"
+                        },
+                        if auto {
+                            format!("{} 正在发送 {count} 个文件", session.sender.alias)
+                        } else {
+                            format!(
+                                "{} 想要发送 {count} 个文件，请到「文件传输」页接受或拒绝",
+                                session.sender.alias
+                            )
+                        },
                     ));
                 }
-                LocalSendEvent::ReceiveUpdate(_) => {}
+                LocalSendEvent::ReceiveUpdate(session) => {
+                    let _ = session;
+                }
                 LocalSendEvent::ReceiveDone(session) => {
+                    let mut history = Vec::new();
                     for file in &session.files {
                         let Some(saved_path) = &file.saved_path else {
                             continue;
@@ -2491,17 +2970,28 @@ impl RootView {
                             .saved_name
                             .clone()
                             .unwrap_or_else(|| file.file_name.clone());
-                        self.transfers.insert(
-                            0,
-                            Transfer {
-                                direction: Direction::Inbound,
-                                name: name.clone(),
-                                size: format_bytes(file.size),
-                                peer: Some(format!("{} · LocalSend", session.sender.alias)),
-                                path: Some(std::path::PathBuf::from(saved_path)),
-                            },
+                        history.push((name.clone(), file.size, saved_path.clone()));
+                        if self.settings.localsend_save_history {
+                            self.transfers.insert(
+                                0,
+                                Transfer {
+                                    direction: Direction::Inbound,
+                                    name: name.clone(),
+                                    size: format_bytes(file.size),
+                                    peer: Some(format!("{} · LocalSend", session.sender.alias)),
+                                    path: Some(std::path::PathBuf::from(saved_path)),
+                                },
+                            );
+                        }
+                    }
+                    for (name, size, saved_path) in history {
+                        self.record_transfer_history(
+                            "inbound",
+                            &name,
+                            size,
+                            &format!("{} · LocalSend", session.sender.alias),
+                            Some(saved_path),
                         );
-                        let _ = name;
                     }
                     self.transfers.truncate(50);
                     self.push_log(LogEntry::success(format!(
@@ -2509,14 +2999,19 @@ impl RootView {
                         session.sender.alias,
                         session.files.len()
                     )));
-                    self.banner = Some(Banner::transient(
-                        "已接收文件",
-                        format!(
-                            "{} 发来的 {} 个文件已保存到接收目录",
-                            session.sender.alias,
-                            session.files.len()
-                        ),
-                    ));
+                    self.finish_localsend_receive_island(&session);
+                    if self.settings.localsend_auto_finish {
+                        self.banner = None;
+                    } else {
+                        self.banner = Some(Banner::transient(
+                            "已接收文件",
+                            format!(
+                                "{} 发来的 {} 个文件已保存到接收目录",
+                                session.sender.alias,
+                                session.files.len()
+                            ),
+                        ));
+                    }
                     crate::tray::notify(
                         "已接收文件",
                         &format!("LocalSend · {}", session.sender.alias),
@@ -2551,25 +3046,40 @@ impl RootView {
                                 || target_name.clone(),
                                 |name| name.to_string_lossy().into_owned(),
                             );
-                        self.transfers.insert(
-                            0,
-                            Transfer {
-                                direction: Direction::Outbound,
-                                name: label,
-                                size,
-                                peer: Some(format!("{target_name} · LocalSend")),
-                                path: local_paths.first().cloned(),
-                            },
+                        if self.settings.localsend_save_history {
+                            self.transfers.insert(
+                                0,
+                                Transfer {
+                                    direction: Direction::Outbound,
+                                    name: label.clone(),
+                                    size,
+                                    peer: Some(format!("{target_name} · LocalSend")),
+                                    path: local_paths.first().cloned(),
+                                },
+                            );
+                            self.transfers.truncate(50);
+                        }
+                        self.record_transfer_history(
+                            "outbound",
+                            &label,
+                            snapshot.sent_bytes,
+                            &format!("{target_name} · LocalSend"),
+                            local_paths
+                                .first()
+                                .map(|path| path.to_string_lossy().into_owned()),
                         );
-                        self.transfers.truncate(50);
                         self.push_log(LogEntry::success(format!(
                             "LocalSend 已发送到 {target_name}（{}）",
                             snapshot.files.len()
                         )));
-                        self.banner = Some(Banner::transient(
-                            "发送完成",
-                            format!("已通过 LocalSend 发送到 {target_name}"),
-                        ));
+                        if self.settings.localsend_auto_finish {
+                            self.banner = None;
+                        } else {
+                            self.banner = Some(Banner::transient(
+                                "发送完成",
+                                format!("已通过 LocalSend 发送到 {target_name}"),
+                            ));
+                        }
                     } else if snapshot.phase == "cancelled" {
                         self.push_log(LogEntry::warn(format!(
                             "已取消发送到 {target_name} 的 LocalSend 传输"
@@ -3683,8 +4193,18 @@ impl RootView {
         self.status = Status::Stopped;
         self.peers.clear();
         self.discovering = false;
+        self.discovering_since = None;
         self.strict_peer_refresh = false;
         self.next_mesh_discovery_at = None;
+        self.refresh_in_flight = false;
+        self.refresh_started_at = None;
+        self.refresh_pending_xiaomi = false;
+        self.refresh_waits_xiaomi = false;
+        self.refresh_xiaomi_count = None;
+        self.refresh_waits_localsend = false;
+        self.refresh_localsend = None;
+        self.refresh_localsend_count = None;
+        self.refresh_feedback = None;
         self.clipboard_connecting = false;
         self.clipboard_connect_started = None;
         self.mesh_synced = false;
@@ -3699,6 +4219,61 @@ impl RootView {
     fn poll(&mut self) -> bool {
         let mut changed = false;
         if self.poll_localsend() {
+            changed = true;
+        }
+        // Close the LocalSend announce window and settle the manual refresh
+        // once both protocols have answered (or the watchdog fires).
+        if self
+            .refresh_localsend
+            .as_ref()
+            .is_some_and(|(started, _)| started.elapsed() >= REFRESH_LOCALSEND_WINDOW)
+        {
+            let heard = self
+                .refresh_localsend
+                .take()
+                .map(|(_, keys)| keys.len())
+                .unwrap_or(0);
+            self.refresh_localsend_count = Some(heard);
+            changed = true;
+        }
+        if self.discovering {
+            if self.discovering_since.is_none() {
+                self.discovering_since = Some(Instant::now());
+            }
+        } else {
+            self.discovering_since = None;
+        }
+        if self.refresh_ready() {
+            let message = self.complete_refresh(false);
+            self.push_log(LogEntry::info(message));
+            changed = true;
+        }
+        if self.discovering
+            && self
+                .discovering_since
+                .is_some_and(|since| since.elapsed() >= DISCOVERY_WATCHDOG)
+        {
+            self.discovering = false;
+            self.discovering_since = None;
+            if self.refresh_waits_xiaomi && self.refresh_xiaomi_count.is_none() {
+                self.refresh_xiaomi_count = Some(self.peers.len());
+            }
+            self.push_log(LogEntry::warn(
+                "小米设备发现超时，已保留当前设备列表；如仍缺失请检查手机与电脑是否在同一局域网",
+            ));
+            changed = true;
+            if self.refresh_ready() {
+                let message = self.complete_refresh(false);
+                self.push_log(LogEntry::info(message));
+            }
+        }
+        if self.refresh_in_flight
+            && self
+                .refresh_started_at
+                .is_some_and(|started| started.elapsed() >= REFRESH_TIMEOUT)
+        {
+            let message = self.complete_refresh(true);
+            self.push_log(LogEntry::warn(message));
             changed = true;
         }
         if self.banner.as_ref().is_some_and(Banner::expired) {
@@ -3776,6 +4351,7 @@ impl RootView {
                     // can fill itself in without waiting for a click.
                     if self.service.discover() {
                         self.discovering = true;
+                        self.discovering_since = Some(Instant::now());
                     }
                     self.next_mesh_discovery_at = Some(Instant::now() + Duration::from_secs(8));
                     self.log
@@ -3882,34 +4458,39 @@ impl RootView {
                     self.push_log(LogEntry::warn(format!("剪贴板连接失败：{error}")));
                 }
                 ServiceEvent::PeersDiscovered { peers } => {
-                    // Keep manually confirmed / connected endpoints for this
-                    // DID even when a background mDNS round returns a stale or
-                    // misparsed address for it.
+                    // Keep manually confirmed / connected endpoints, and never
+                    // blank the list when a round comes back empty.
                     let strict = std::mem::take(&mut self.strict_peer_refresh);
-                    let peers = if strict {
-                        // 「刷新」is a strict snapshot: only what this round
-                        // found (plus the currently connected phone) stays.
-                        let mut peers = peers;
-                        if let Some(did) = self.mesh_peer_did.as_deref()
-                            && !peers.iter().any(|peer| peer.did.eq_ignore_ascii_case(did))
-                            && let Some(connected) = self
-                                .peers
-                                .iter()
-                                .find(|peer| peer.did.eq_ignore_ascii_case(did))
-                        {
-                            peers.push(connected.clone());
-                        }
-                        peers
-                    } else {
-                        mc_core::peers::overlay_verified_peers(peers, &self.peers)
-                    };
+                    let peers = mc_core::peers::overlay_verified_peers(peers, &self.peers);
                     let count = peers.len();
                     self.peers = peers;
                     self.sort_peers_with_pin();
                     self.discovering = false;
+                    self.discovering_since = None;
                     self.push_log(LogEntry::info(format!("发现 {count} 台附近设备")));
                     self.maybe_auto_connect_clipboard();
                     self.next_mesh_discovery_at = Some(Instant::now() + Duration::from_secs(8));
+                    if strict {
+                        self.refresh_xiaomi_count = Some(count);
+                    }
+                    if self.refresh_pending_xiaomi && self.service.is_running() {
+                        self.refresh_pending_xiaomi = false;
+                        if self.service.discover_strict() {
+                            self.strict_peer_refresh = true;
+                            self.discovering = true;
+                            self.discovering_since = Some(Instant::now());
+                        } else if self.refresh_waits_xiaomi && self.refresh_xiaomi_count.is_none()
+                        {
+                            // Could not start the queued round: settle with
+                            // the current list so the UI never hangs on
+                            // “正在刷新…”.
+                            self.refresh_xiaomi_count = Some(count);
+                        }
+                    }
+                    if self.refresh_ready() {
+                        let message = self.complete_refresh(false);
+                        self.push_log(LogEntry::info(message));
+                    }
                 }
                 ServiceEvent::ManualPeerProbed { peer, error } => {
                     if let Some(peer) = peer {
@@ -4302,6 +4883,7 @@ impl RootView {
             // without requiring a manual "refresh" click.
             if self.service.discover() {
                 self.discovering = true;
+                self.discovering_since = Some(Instant::now());
                 self.next_mesh_discovery_at = Some(Instant::now() + Duration::from_secs(8));
             }
         }
@@ -5333,8 +5915,10 @@ impl RootView {
         );
         filter_row.push(ui::button(
             "radar-refresh",
-            if self.discovering {
+            if self.refresh_in_flight {
                 "正在刷新…"
+            } else if self.discovering {
+                "正在发现…"
             } else {
                 "刷新"
             },
@@ -5350,6 +5934,39 @@ impl RootView {
             .gap(px(8.))
             .children(filter_row)
             .into_any_element();
+        // Visible result of the latest manual refresh, right under the toolbar
+        // so the home page never silently swallows a click or a 0-device pass.
+        let refresh_status = self.refresh_feedback.as_ref().map(|text| {
+            div()
+                .id("radar-refresh-result")
+                .debug_selector(|| "radar-refresh-result".into())
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .w(px(6.))
+                        .h(px(6.))
+                        .rounded_full()
+                        .bg(argb(if self.refresh_in_flight {
+                            p.accent
+                        } else {
+                            p.muted()
+                        })),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(px(ui::CAPTION.size))
+                        .line_height(px(ui::CAPTION.line))
+                        .text_color(argb(p.muted()))
+                        .child(text.clone()),
+                )
+                .into_any_element()
+        });
 
         // Radar card.
         let empty_radar_hint = if self.radar_filter == RadarFilter::Xiaomi && self.peers.is_empty()
@@ -5459,6 +6076,9 @@ impl RootView {
                 if peer.offline() { " · 离线" } else { "" }
             );
             let name = peer.name().to_owned();
+            let favorite_id = Self::localsend_favorite_id(peer);
+            let is_favorite = self.settings.is_favorite(&favorite_id);
+            let favorite_peer = peer.clone();
             let row_selector = format!("radar-row-{slot}");
             let ls_selector = format!("localsend-row-{index}");
             let row_id = id.clone();
@@ -5483,6 +6103,22 @@ impl RootView {
                                 vec![
                                     lab::device_tile(device_icon, 42., false, p),
                                     lab::text_block(&name, &detail, p),
+                                    lab::icon_button(
+                                        SharedString::from(format!("localsend-fav-{index}")),
+                                        if is_favorite {
+                                            "icons/lab-star-filled.svg"
+                                        } else {
+                                            "icons/lab-star.svg"
+                                        },
+                                        18.0,
+                                        30.0,
+                                        if is_favorite { 0xFFC83D } else { p.text_secondary },
+                                        p,
+                                        cx.listener(move |this, _, _window, cx| {
+                                            this.toggle_favorite_local(&favorite_peer);
+                                            cx.notify();
+                                        }),
+                                    ),
                                     ui::button(
                                         SharedString::from(format!("localsend-send-{index}")),
                                         "发送",
@@ -5523,8 +6159,109 @@ impl RootView {
             ],
         );
 
-        let mut blocks: Vec<gpui::AnyElement> =
-            vec![toolbar, lab::grid(vec![radar_card], vec![list_card])];
+        let mut blocks: Vec<gpui::AnyElement> = vec![toolbar];
+        if let Some(status) = refresh_status {
+            blocks.push(status);
+        }
+        blocks.push(lab::grid(vec![radar_card], vec![list_card]));
+
+        // Favorited devices (LocalSend + Xiaomi), pinned for quick access.
+        let favorites = self.settings.favorites.clone();
+        if !favorites.is_empty() {
+            let mut fav_rows: Vec<gpui::AnyElement> = Vec::new();
+            for (idx, favorite) in favorites.iter().enumerate() {
+                let favorite = favorite.clone();
+                let is_localsend = favorite.protocol == "localsend";
+                let ls_peer = if is_localsend {
+                    self.localsend
+                        .peers
+                        .iter()
+                        .find(|peer| {
+                            let id = Self::localsend_favorite_id(peer);
+                            let peer_key =
+                                crate::localsend::ip_match_key(&peer.device.ip, peer.device.port);
+                            id == favorite.id
+                                || peer_key == favorite.id
+                                || (!favorite.ip.is_empty()
+                                    && peer_key
+                                        == crate::localsend::ip_match_key(
+                                            &favorite.ip,
+                                            favorite.port,
+                                        ))
+                        })
+                        .cloned()
+                } else {
+                    None
+                };
+                let xiaomi_peer = if is_localsend {
+                    None
+                } else {
+                    self.peers
+                        .iter()
+                        .find(|peer| peer.did == favorite.id)
+                        .cloned()
+                };
+                let online = ls_peer.is_some() || xiaomi_peer.is_some();
+                let detail = format!(
+                    "{} · {}:{} · {}",
+                    if is_localsend { "LocalSend" } else { "小米互传" },
+                    favorite.ip,
+                    favorite.port,
+                    if online { "在线" } else { "离线" }
+                );
+                let remove_fav = favorite.clone();
+                let mut row_children: Vec<gpui::AnyElement> = vec![
+                    lab::icon_button(
+                        SharedString::from(format!("favorite-star-{idx}")),
+                        "icons/lab-star-filled.svg",
+                        18.0,
+                        30.0,
+                        0xFFC83D,
+                        p,
+                        cx.listener(move |this, _, _window, cx| {
+                            this.remove_favorite_device(&remove_fav);
+                            cx.notify();
+                        }),
+                    ),
+                    lab::text_block(&favorite.alias, &detail, p),
+                ];
+                if let Some(peer) = ls_peer {
+                    row_children.push(ui::button(
+                        SharedString::from(format!("favorite-send-ls-{idx}")),
+                        "发送",
+                        ui::ButtonVariant::Standard,
+                        p,
+                        cx.listener(move |this, _, _, cx| {
+                            this.send_to_local(peer.clone(), cx);
+                        }),
+                    ));
+                } else if let Some(peer) = xiaomi_peer {
+                    row_children.push(ui::button(
+                        SharedString::from(format!("favorite-send-xiaomi-{idx}")),
+                        "发送",
+                        ui::ButtonVariant::Standard,
+                        p,
+                        cx.listener(move |this, _, _, cx| {
+                            this.send_to(peer.clone(), cx);
+                        }),
+                    ));
+                }
+                fav_rows.push(lab::row(idx + 1 == favorites.len(), p, row_children));
+            }
+            blocks.push(lab::card(
+                "share-favorites",
+                p,
+                vec![
+                    lab::card_title(&format!("收藏设备 · {} 台", favorites.len()), Vec::new(), p),
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .children(fav_rows)
+                        .into_any_element(),
+                ],
+            ));
+        }
 
         // Selected LocalSend device: the send action for the staged files.
         if let Some(peer) = self
@@ -7704,11 +8441,19 @@ impl RootView {
         });
         let localsend_status = if self.localsend.is_running() {
             format!(
-                "运行中 · HTTPS 端口 {} · 指纹 {} · 每次接收前确认",
+                "运行中 · {} 端口 {} · 指纹 {} · {}",
+                if self.settings.localsend_encrypt { "HTTPS" } else { "HTTP" },
                 self.localsend
                     .port
                     .unwrap_or(mc_localsend::protocol::DEFAULT_PORT),
-                &self.localsend.fingerprint[..self.localsend.fingerprint.len().min(12)]
+                &self.localsend.fingerprint[..self.localsend.fingerprint.len().min(12)],
+                if !self.settings.localsend_auto_save {
+                    "每次接收前确认"
+                } else if self.settings.localsend_auto_save_favorites_only {
+                    "自动接收收藏设备"
+                } else {
+                    "自动接收全部设备"
+                }
             )
         } else if let Some(error) = &self.localsend.error {
             format!("启动失败：{error}")
@@ -7761,8 +8506,187 @@ impl RootView {
                     ),
                 ],
             ),
+            div().h(px(8.)).into_any_element(),
+            ui::section_header("LocalSend 设置", []),
+            ui::card(
+                "card-localsend-settings",
+                p,
+                vec![
+                    self.settings_input_row(
+                        "save-localsend-alias",
+                        "LocalSend 设备名称",
+                        self.localsend_alias_input.clone(),
+                        "保存",
+                        p,
+                        |this, raw, cx| this.apply_localsend_alias(raw, cx),
+                        cx,
+                    ),
+                    Self::settings_caption(
+                        "留空时跟随本机广播名称；修改后自动重启 LocalSend 协议。",
+                        p.text_secondary,
+                    ),
+                    Self::settings_divider(p),
+                    self.settings_input_row(
+                        "save-localsend-port",
+                        "监听端口（UDP/TCP）",
+                        self.localsend_port_input.clone(),
+                        "保存",
+                        p,
+                        |this, raw, cx| this.apply_localsend_port(raw, cx),
+                        cx,
+                    ),
+                    Self::settings_divider(p),
+                    self.switch_row(
+                        "localsend-encrypt",
+                        (
+                            "启用 HTTPS 加密",
+                            "关闭后使用明文 HTTP（兼容旧版 LocalSend）；证书指纹校验始终开启",
+                        ),
+                        self.settings.localsend_encrypt,
+                        p,
+                        cx.listener(|this, _, _window, cx| {
+                            this.settings.localsend_encrypt = !this.settings.localsend_encrypt;
+                            this.settings.save();
+                            this.restart_localsend();
+                            cx.notify();
+                        }),
+                        cx,
+                    ),
+                    Self::settings_divider(p),
+                    self.switch_row(
+                        "localsend-auto-save",
+                        (
+                            "自动接收文件",
+                            "收到传输请求时直接接收并保存到接收目录，不再逐个确认",
+                        ),
+                        self.settings.localsend_auto_save,
+                        p,
+                        cx.listener(|this, _, _window, cx| {
+                            this.settings.localsend_auto_save = !this.settings.localsend_auto_save;
+                            this.settings.save();
+                            this.sync_localsend_policy();
+                            cx.notify();
+                        }),
+                        cx,
+                    ),
+                    Self::settings_divider(p),
+                    self.switch_row(
+                        "localsend-auto-save-favorites",
+                        (
+                            "仅自动接收收藏设备",
+                            "开启自动接收后，只对收藏（星标）的 LocalSend 设备免确认；其他设备仍需手动接受",
+                        ),
+                        self.settings.localsend_auto_save_favorites_only,
+                        p,
+                        cx.listener(|this, _, _window, cx| {
+                            this.settings.localsend_auto_save_favorites_only =
+                                !this.settings.localsend_auto_save_favorites_only;
+                            this.settings.save();
+                            this.sync_localsend_policy();
+                            cx.notify();
+                        }),
+                        cx,
+                    ),
+                    Self::settings_divider(p),
+                    self.switch_row(
+                        "localsend-pin-enabled",
+                        (
+                            "启用 PIN 保护",
+                            "接收文件前要求发送方输入 4–8 位数字 PIN（需先在下方设置 PIN）",
+                        ),
+                        self.settings.localsend_pin_enabled,
+                        p,
+                        cx.listener(|this, _, _window, cx| {
+                            if !this.settings.localsend_pin_enabled && this.settings.localsend_pin().is_none() {
+                                this.banner = Some(Banner::error("请先设置 4–8 位数字 PIN，再启用 PIN 保护"));
+                            } else {
+                                this.settings.localsend_pin_enabled = !this.settings.localsend_pin_enabled;
+                                this.settings.save();
+                                this.sync_localsend_policy();
+                            }
+                            cx.notify();
+                        }),
+                        cx,
+                    ),
+                    self.settings_input_row(
+                        "save-localsend-pin",
+                        "PIN 码",
+                        self.localsend_pin_input.clone(),
+                        "保存",
+                        p,
+                        |this, raw, cx| this.apply_localsend_pin(raw, cx),
+                        cx,
+                    ),
+                    Self::settings_divider(p),
+                    self.switch_row(
+                        "localsend-auto-finish",
+                        (
+                            "结束时自动关闭提示",
+                            "传输完成后立即收起悬浮岛并关闭完成提示，不显示「已接收/发送完成」",
+                        ),
+                        self.settings.localsend_auto_finish,
+                        p,
+                        cx.listener(|this, _, _window, cx| {
+                            this.settings.localsend_auto_finish = !this.settings.localsend_auto_finish;
+                            this.settings.save();
+                            cx.notify();
+                        }),
+                        cx,
+                    ),
+                    Self::settings_divider(p),
+                    self.switch_row(
+                        "localsend-verify-checksums",
+                        (
+                            "接收时验证文件校验和",
+                            "接收完成后核对 SHA-256，校验不一致会标记失败",
+                        ),
+                        self.settings.localsend_verify_checksums,
+                        p,
+                        cx.listener(|this, _, _window, cx| {
+                            this.settings.localsend_verify_checksums = !this.settings.localsend_verify_checksums;
+                            this.settings.save();
+                            this.sync_localsend_policy();
+                            cx.notify();
+                        }),
+                        cx,
+                    ),
+                    Self::settings_divider(p),
+                    self.switch_row(
+                        "localsend-create-checksums",
+                        (
+                            "发送时生成文件校验和",
+                            "发送文件前计算 SHA-256 供接收方验证，大文件会略微增加准备时间",
+                        ),
+                        self.settings.localsend_create_checksums,
+                        p,
+                        cx.listener(|this, _, _window, cx| {
+                            this.settings.localsend_create_checksums = !this.settings.localsend_create_checksums;
+                            this.settings.save();
+                            this.sync_localsend_policy();
+                            cx.notify();
+                        }),
+                        cx,
+                    ),
+                    Self::settings_divider(p),
+                    self.switch_row(
+                        "localsend-save-history",
+                        (
+                            "保存传输历史",
+                            "在传输页保留最近的 LocalSend 发送/接收记录（最多 80 条）",
+                        ),
+                        self.settings.localsend_save_history,
+                        p,
+                        cx.listener(|this, _, _window, cx| {
+                            this.settings.localsend_save_history = !this.settings.localsend_save_history;
+                            this.settings.save();
+                            cx.notify();
+                        }),
+                        cx,
+                    ),
+                ],
+            ),
             Self::settings_caption(
-                "LocalSend 与小米互传使用独立的协议栈与端口；同一台设备可能同时出现在两个协议里，雷达会按协议分别标注，不会合并。小米互传服务的启动/停止位于「常规」。",
+                "LocalSend 与小米互传使用独立的协议栈与端口；同一台设备可能同时出现在两个协议里，雷达会按协议分别标注，不会合并。小米互传服务的启动/停止位于「常规」。在「设备雷达」中点击设备行右侧的星标可收藏/取消收藏 LocalSend 设备。",
                 p.muted(),
             ),
         ]
@@ -7827,6 +8751,12 @@ impl RootView {
                             refresh_all,
                         ))
                         .into_any_element(),
+                    Self::settings_caption(
+                        self.refresh_feedback.as_deref().unwrap_or(
+                            "点击上方按钮同时查找小米互传与 LocalSend 设备，刷新结果会显示在这里。",
+                        ),
+                        p.muted(),
+                    ),
                     Self::settings_caption(
                         "若局域网无法发现设备：确认 Windows 防火墙已放行专用网络，并检查路由器是否开启组播；也可在设备雷达页输入 IP:端口 手动探测。",
                         p.muted(),
@@ -8399,6 +9329,45 @@ impl RootView {
             }
         }
         changed
+    }
+
+    /// A labeled settings text field with a save button. The closure receives
+    /// the raw input text when the button is clicked.
+    fn settings_input_row(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        input: Entity<TextInput>,
+        button_label: &'static str,
+        p: &ui::Palette,
+        on_save: impl Fn(&mut Self, String, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let input_for_click = input.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(Self::settings_heading(label))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().flex_1().min_w(px(0.)).child(input))
+                    .child(ui::button(
+                        id,
+                        button_label,
+                        ui::ButtonVariant::Standard,
+                        p,
+                        cx.listener(move |this, _, _window, cx| {
+                            let raw = input_for_click.read(cx).text().to_owned();
+                            on_save(this, raw, cx);
+                        }),
+                    )),
+            )
+            .into_any_element()
     }
 
     /// A Win11 toggle row whose knob, fill and transitions follow the

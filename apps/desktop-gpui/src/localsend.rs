@@ -4,19 +4,78 @@
 //! peer list, pending/active receive sessions, outgoing tasks and the
 //! collected event queue drained by `RootView::poll`.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use mc_localsend::protocol::{DEFAULT_PORT, RemoteDevice};
 use mc_localsend::sender::{SendSnapshot, SendTarget};
-use mc_localsend::server::SessionSnapshot;
+use mc_localsend::server::{SenderSnapshot, SessionSnapshot};
 use mc_localsend::{LocalSendConfig, LocalSendEvent, LocalSendService};
 
 /// How long a discovered LocalSend peer stays "online" without an announcement.
 pub const PEER_STALE_AFTER: Duration = Duration::from_secs(180);
 /// Maximum number of LocalSend peers kept in the radar.
 pub const MAX_PEERS: usize = 64;
+
+/// Quick Save policy shared with the receiver server: the server checks it
+/// inside `/prepare-upload`, so auto-accept does not depend on the UI polling.
+#[derive(Debug, Clone, Default)]
+pub struct AutoAcceptPolicy {
+    /// Quick Save master switch.
+    pub auto_save: bool,
+    /// With Quick Save on, only auto-accept favorited senders.
+    pub favorites_only: bool,
+    /// Match keys: uppercase fingerprints and `ip:<ip>:<port>` pairs.
+    pub favorites: HashSet<String>,
+}
+
+impl AutoAcceptPolicy {
+    /// Whether an incoming request from `sender` is accepted without asking.
+    #[must_use]
+    pub fn accepts(&self, sender: &SenderSnapshot) -> bool {
+        if !self.auto_save {
+            return false;
+        }
+        if !self.favorites_only {
+            return true;
+        }
+        self.is_favorite(sender)
+    }
+
+    /// Whether `sender` matches a favorited entry.
+    #[must_use]
+    pub fn is_favorite(&self, sender: &SenderSnapshot) -> bool {
+        let fingerprint = sender.fingerprint.trim().to_ascii_uppercase();
+        if !fingerprint.is_empty() && self.favorites.contains(&fingerprint) {
+            return true;
+        }
+        self.favorites.contains(&ip_match_key(&sender.ip, sender.port))
+    }
+}
+
+/// Normalized `ip:<ip>:<port>` fallback match key for a sender.
+#[must_use]
+pub fn ip_match_key(ip: &str, port: u16) -> String {
+    let ip = normalize_ip(ip);
+    let port = if port == 0 { DEFAULT_PORT } else { port };
+    format!("ip:{ip}:{port}")
+}
+
+/// Strips IPv6-mapped IPv4 prefixes and whitespace from a sender address.
+#[must_use]
+pub fn normalize_ip(ip: &str) -> String {
+    let trimmed = ip.trim();
+    trimmed
+        .strip_prefix("::ffff:")
+        .or_else(|| trimmed.strip_prefix("::FFFF:"))
+        .unwrap_or(trimmed)
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_owned()
+}
 
 /// A LocalSend device known to the shell.
 #[derive(Debug, Clone)]
@@ -138,6 +197,7 @@ impl Task {
 pub struct Runtime {
     service: Option<LocalSendService>,
     receiver: Option<Receiver<LocalSendEvent>>,
+    policy: Arc<RwLock<AutoAcceptPolicy>>,
     /// Known LocalSend devices, newest first.
     pub peers: Vec<Peer>,
     /// Incoming sessions (pending, active, recently done).
@@ -176,18 +236,17 @@ impl Runtime {
     /// Starts the receiver server and multicast discovery.
     pub fn start(
         &mut self,
-        device_name: &str,
-        inbox_dir: PathBuf,
-        data_dir: PathBuf,
+        config: &LocalSendConfig,
     ) -> Result<u16, String> {
         self.stop();
-        let config = LocalSendConfig {
-            device_name: device_name.to_owned(),
-            inbox_dir,
-            data_dir,
-            port: DEFAULT_PORT,
-            discovery: true,
-        };
+        let policy = Arc::clone(&self.policy);
+        let mut config = config.clone();
+        config.auto_accept = Some(Arc::new(move |sender: &SenderSnapshot| {
+            policy
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .accepts(sender)
+        }));
         let (sender, receiver) = channel();
         let service = LocalSendService::start(&config, sender)?;
         let port = service.port();
@@ -215,6 +274,44 @@ impl Runtime {
     pub fn set_inbox_dir(&mut self, dir: PathBuf) {
         if let Some(service) = &self.service {
             service.set_inbox_dir(dir);
+        }
+    }
+
+    /// Replaces the Quick Save policy checked by the receiver server.
+    pub fn set_policy(&mut self, policy: AutoAcceptPolicy) {
+        *self
+            .policy
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
+    }
+
+    /// Current Quick Save policy.
+    #[must_use]
+    pub fn policy(&self) -> AutoAcceptPolicy {
+        self.policy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Updates the receive PIN required by `/prepare-upload`.
+    pub fn set_pin(&mut self, pin: Option<String>) {
+        if let Some(service) = &self.service {
+            service.set_pin(pin);
+        }
+    }
+
+    /// Enables or disables SHA-256 verification of incoming files.
+    pub fn set_verify_checksums(&mut self, verify: bool) {
+        if let Some(service) = &self.service {
+            service.set_verify_checksums(verify);
+        }
+    }
+
+    /// Enables or disables SHA-256 checksums for outgoing files.
+    pub fn set_create_checksums(&mut self, create: bool) {
+        if let Some(service) = &self.service {
+            service.set_create_checksums(create);
         }
     }
 

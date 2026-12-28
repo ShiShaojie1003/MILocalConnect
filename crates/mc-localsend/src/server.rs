@@ -38,8 +38,12 @@ const MAX_JSON_BODY: usize = 8 * 1024 * 1024;
 const MAX_FILES_PER_SESSION: usize = 5000;
 const MAX_CONNECTIONS: usize = 64;
 
+/// Callback deciding whether an incoming sender is accepted without asking
+/// the user (Quick Save / "自动保存").
+pub type AutoAcceptFn = Arc<dyn Fn(&SenderSnapshot) -> bool + Send + Sync>;
+
 /// Runtime receiver settings supplied by the host application.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ServerSettings {
     /// Directory received files are published to.
     pub download_dir: PathBuf,
@@ -47,6 +51,20 @@ pub struct ServerSettings {
     pub pin: Option<String>,
     /// Verify SHA-256 checksums when the sender provides one.
     pub verify_checksums: bool,
+    /// Accepts matching senders without asking. `None` asks the user.
+    pub auto_accept: Option<AutoAcceptFn>,
+}
+
+impl std::fmt::Debug for ServerSettings {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ServerSettings")
+            .field("download_dir", &self.download_dir)
+            .field("pin", &self.pin)
+            .field("verify_checksums", &self.verify_checksums)
+            .field("auto_accept", &self.auto_accept.is_some())
+            .finish()
+    }
 }
 
 /// Events emitted by the receiver server.
@@ -62,6 +80,13 @@ pub enum ServerEvent {
     SessionDone(SessionSnapshot),
     /// A pending session was declined/timed out or a finished one expired.
     SessionRemoved(SessionSnapshot),
+    /// Human readable diagnostic message for the host application log.
+    Log {
+        /// `info`, `warn` or `error`.
+        level: &'static str,
+        /// Message text.
+        message: String,
+    },
 }
 
 /// One file inside an incoming `LocalSend` session.
@@ -305,6 +330,13 @@ impl ServerShared {
 
     fn emit(&self, event: ServerEvent) {
         let _ = self.events.send(event);
+    }
+
+    fn log(&self, level: &'static str, message: impl Into<String>) {
+        self.emit(ServerEvent::Log {
+            level,
+            message: message.into(),
+        });
     }
 
     fn maybe_emit_progress(&self, session: &mut Session, force: bool) {
@@ -589,6 +621,17 @@ fn watchdog_loop(shared: &Arc<ServerShared>) {
 }
 
 fn handle_connection(shared: &Arc<ServerShared>, tcp: TcpStream) {
+    let peer = tcp
+        .peer_addr()
+        .map(|addr| addr.ip().to_string())
+        .unwrap_or_else(|_| "unknown".to_owned());
+    shared.log(
+        "info",
+        format!(
+            "LocalSend 收到来自 {peer} 的连接（端口 {}）",
+            shared.port
+        ),
+    );
     let _ = tcp.set_nodelay(true);
     let _ = tcp.set_read_timeout(Some(Duration::from_millis(200)));
     let mut first = [0_u8; 1];
@@ -609,14 +652,28 @@ fn handle_connection(shared: &Arc<ServerShared>, tcp: TcpStream) {
                     return;
                 }
             }
-            Err(_) => return,
+            Err(error) => {
+                shared.log(
+                    "warn",
+                    format!("LocalSend 连接 {peer} 读取首字节失败：{error}"),
+                );
+                return;
+            }
         }
     };
     let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
     let stream = if is_tls {
         match http::accept_tls(tcp, Arc::clone(&shared.tls_config)) {
             Ok(stream) => stream,
-            Err(_) => return,
+            Err(error) => {
+                shared.log(
+                    "warn",
+                    format!(
+                        "LocalSend TLS 握手失败（来自 {peer}）：{error}。请确认手机与电脑时间/网络正常，且中间没有代理拦截。"
+                    ),
+                );
+                return;
+            }
         }
     } else {
         ServerStream::Plain(tcp)
@@ -637,7 +694,31 @@ fn route_path(raw: &str) -> String {
 fn handle_request(shared: &Arc<ServerShared>, ctx: &mut RequestCtx) -> Response {
     let path = route_path(&ctx.path);
     let base = API_BASE.to_ascii_lowercase();
-    let method = ctx.method.as_str();
+    let method = ctx.method.clone();
+    let response = route_request(shared, ctx, &path, &base, &method);
+    let is_interesting = path == format!("{base}/prepare-upload")
+        || path == format!("{base}/register")
+        || path == format!("{base}/upload");
+    if is_interesting || (path.starts_with(&base) && response.status >= 400) {
+        let level = if response.status >= 400 { "warn" } else { "info" };
+        shared.log(
+            level,
+            format!(
+                "LocalSend API {method} {} 来自 {} → HTTP {}",
+                ctx.path, ctx.peer_ip, response.status
+            ),
+        );
+    }
+    response
+}
+
+fn route_request(
+    shared: &Arc<ServerShared>,
+    ctx: &mut RequestCtx,
+    path: &str,
+    base: &str,
+    method: &str,
+) -> Response {
     if method == "OPTIONS" {
         return Response::no_content();
     }
@@ -724,12 +805,26 @@ fn handle_prepare(shared: &Arc<ServerShared>, ctx: &mut RequestCtx) -> Response 
     if let Some(pin) = settings.pin.as_deref().filter(|pin| !pin.is_empty()) {
         let supplied = ctx.query_get("pin").unwrap_or("");
         if supplied != pin {
+            shared.log(
+                "warn",
+                format!(
+                    "LocalSend 传输请求被拒绝（来自 {}）：PIN 校验失败",
+                    ctx.peer_ip
+                ),
+            );
             return Response::text(401, "PIN required / Invalid PIN");
         }
     }
     let body = match ctx.read_full_body(MAX_JSON_BODY) {
         Ok(body) => body,
         Err(status) => {
+            shared.log(
+                "warn",
+                format!(
+                    "LocalSend 传输请求读取失败（来自 {}）：HTTP {status}",
+                    ctx.peer_ip
+                ),
+            );
             return Response::text(
                 status,
                 if status == 413 {
@@ -745,12 +840,28 @@ fn handle_prepare(shared: &Arc<ServerShared>, ctx: &mut RequestCtx) -> Response 
     } else {
         match serde_json::from_slice(&body) {
             Ok(value) => value,
-            Err(_) => return Response::text(400, "Invalid JSON body"),
+            Err(error) => {
+                shared.log(
+                    "warn",
+                    format!(
+                        "LocalSend 传输请求 JSON 无法解析（来自 {}）：{error}",
+                        ctx.peer_ip
+                    ),
+                );
+                return Response::text(400, "Invalid JSON body");
+            }
         }
     };
     let info_object = parsed.get("info").filter(|value| value.is_object());
     let files_object = parsed.get("files").and_then(Value::as_object);
     let (Some(_info), Some(files_object)) = (info_object, files_object) else {
+        shared.log(
+            "warn",
+            format!(
+                "LocalSend 传输请求格式无效（来自 {}）：缺少 info 或 files 字段",
+                ctx.peer_ip
+            ),
+        );
         return Response::text(400, "Invalid body");
     };
     let entries: Vec<(String, Value)> = files_object
@@ -758,9 +869,24 @@ fn handle_prepare(shared: &Arc<ServerShared>, ctx: &mut RequestCtx) -> Response 
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
     if entries.len() > MAX_FILES_PER_SESSION {
+        shared.log(
+            "warn",
+            format!(
+                "LocalSend 传输请求被拒绝（来自 {}）：文件数 {} 超过上限",
+                ctx.peer_ip,
+                entries.len()
+            ),
+        );
         return Response::text(400, "Too many files");
     }
     if entries.is_empty() {
+        shared.log(
+            "info",
+            format!(
+                "LocalSend 预请求来自 {} 但未声明任何文件，已忽略",
+                ctx.peer_ip
+            ),
+        );
         return Response::no_content();
     }
 
@@ -814,19 +940,61 @@ fn handle_prepare(shared: &Arc<ServerShared>, ctx: &mut RequestCtx) -> Response 
     let session_id;
     let snap_before_wait;
     let deadline;
+    let auto_accepted;
+    let mut superseded: Option<SessionSnapshot> = None;
     {
         let mut state = shared
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing) = state.session.as_ref()
-            && matches!(existing.state, SessionState::Pending | SessionState::Active)
-        {
-            return Response::text(409, "Blocked by another session");
+        if let Some(existing) = state.session.as_ref() {
+            match existing.state {
+                SessionState::Active => {
+                    shared.log(
+                        "warn",
+                        format!(
+                            "LocalSend 传输请求被拒绝（来自 {}）：已有正在接收的会话（{} 个文件）",
+                            ctx.peer_ip,
+                            existing.files.len()
+                        ),
+                    );
+                    return Response::text(409, "Blocked by another session");
+                }
+                SessionState::Pending => {
+                    // Phone senders retry by issuing a brand-new prepare-upload
+                    // (new session) after a cancel/timeout. Keeping the old
+                    // pending request would answer 409 to the very retry the
+                    // phone is waiting on. An expired pending request, or one
+                    // from the same sender endpoint, is therefore superseded
+                    // instead of blocking the new request.
+                    let expired = Instant::now() >= existing.decision_deadline;
+                    let same_fingerprint = !existing.sender.fingerprint.is_empty()
+                        && existing.sender.fingerprint == sender.fingerprint;
+                    let same_endpoint = existing.sender_ip == sender_ip
+                        && existing.sender.port == sender.port
+                        && sender.port != 0;
+                    if !expired && !same_fingerprint && !same_endpoint {
+                        shared.log(
+                            "warn",
+                            format!(
+                                "LocalSend 传输请求被拒绝（来自 {}）：上一个来自 {} 的请求仍在等待确认",
+                                ctx.peer_ip, existing.sender_ip
+                            ),
+                        );
+                        return Response::text(409, "Blocked by another session");
+                    }
+                    if let Some(mut old) = state.session.take() {
+                        old.state = SessionState::Declined;
+                        old.decision = Some(false);
+                        superseded = Some(snapshot(&old));
+                    }
+                }
+                _ => {}
+            }
         }
         session_id = random_token(12);
         deadline = Instant::now() + shared.decision_timeout;
-        let session = Session {
+        let mut session = Session {
             id: session_id.clone(),
             state: SessionState::Pending,
             files,
@@ -841,8 +1009,30 @@ fn handle_prepare(shared: &Arc<ServerShared>, ctx: &mut RequestCtx) -> Response 
             remove_deadline: None,
             last_progress_emit: Instant::now().checked_sub(Duration::from_secs(1)).unwrap(),
         };
+        // Quick Save: an auto-accept policy answers the decision immediately,
+        // so the sender does not have to wait for the UI poll loop.
+        auto_accepted = settings
+            .auto_accept
+            .as_ref()
+            .is_some_and(|decide| decide(&snapshot(&session).sender));
+        if auto_accepted {
+            session.decision = Some(true);
+        }
         snap_before_wait = snapshot(&session);
         state.session = Some(session);
+    }
+    if let Some(old) = superseded {
+        shared.log(
+            "info",
+            format!(
+                "LocalSend 上一个未确认的传输请求来自 {}，已被同一发送方的新请求取代",
+                old.sender.ip
+            ),
+        );
+        shared.emit(ServerEvent::SessionRemoved(old));
+    }
+    if auto_accepted {
+        shared.decision_cv.notify_all();
     }
     shared.emit(ServerEvent::Incoming(snap_before_wait));
 

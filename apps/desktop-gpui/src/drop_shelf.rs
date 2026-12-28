@@ -79,6 +79,8 @@ pub(crate) enum ShelfPhase {
     Staged,
     /// A send request is in flight in the service worker.
     Sending,
+    /// An incoming transfer request is waiting, or a receive is running.
+    Receiving,
     /// The service confirmed delivery (briefly visible before auto-hide).
     Done,
     /// The service rejected the transfer; retry or close.
@@ -364,6 +366,8 @@ impl Render for DropShelfView {
         let outcome = root.shelf_outcome();
         let progress = root.shelf_progress();
         let local_sending = root.shelf_local_sending();
+        let receive = root.shelf_receive_session();
+        let receive_progress = root.shelf_receive_progress();
         let discovering = root.shelf_discovering();
         let peers = root.shelf_peers();
         let local_peers = root.shelf_local_peers();
@@ -416,6 +420,38 @@ impl Render for DropShelfView {
                 };
                 ("正在传送".to_owned(), detail)
             }
+            ShelfPhase::Receiving => {
+                match receive.as_ref() {
+                    Some(session) if session.state == "pending" => (
+                        "收到文件传输请求".to_owned(),
+                        format!(
+                            "{} 想要发送 {} 个文件 · {}",
+                            session.sender.alias,
+                            session.files.len(),
+                            format_bytes(session.total_size)
+                        ),
+                    ),
+                    Some(session) => {
+                        let detail = receive_progress.map_or_else(
+                            || "正在保存文件".to_owned(),
+                            |(received, total)| {
+                                if total > 0 {
+                                    format!(
+                                        "{} 正在发送 · {} / {}",
+                                        session.sender.alias,
+                                        format_bytes(received),
+                                        format_bytes(total)
+                                    )
+                                } else {
+                                    "正在保存文件".to_owned()
+                                }
+                            },
+                        );
+                        ("正在接收文件".to_owned(), detail)
+                    }
+                    None => ("正在接收文件".to_owned(), "MILocalConnect".to_owned()),
+                }
+            }
             ShelfPhase::Done => (
                 "传输完成".to_owned(),
                 match outcome.as_ref() {
@@ -434,7 +470,11 @@ impl Render for DropShelfView {
         // Keep a progress surface visible for every sending state. Xiaomi
         // transfers currently do not expose byte-level progress, so they use
         // an indeterminate-looking fill instead of collapsing to an empty row.
-        let percent = if phase == ShelfPhase::Sending && local_sending {
+        let percent = if phase == ShelfPhase::Receiving && receive.is_some() {
+            receive_progress.and_then(|(received, total)| {
+                (total > 0).then(|| ((received as f64 / total as f64).clamp(0.0, 1.0) * 100.0).round())
+            })
+        } else if phase == ShelfPhase::Sending && local_sending {
             progress.and_then(|(sent, total)| {
                 (total > 0).then(|| ((sent as f64 / total as f64).clamp(0.0, 1.0) * 100.0).round())
             })
@@ -504,6 +544,49 @@ impl Render for DropShelfView {
                         .child(progress_label)
                         .into_any_element(),
                 );
+            }
+            ShelfPhase::Receiving => {
+                if let Some(session) = receive.as_ref().filter(|session| session.state == "pending") {
+                    let accept_id = session.session_id.clone();
+                    let root_accept = self.root.clone();
+                    extras.push(action_button(
+                        "shelf-accept-receive",
+                        "接受",
+                        true,
+                        &p,
+                        move |_, _, app| {
+                            root_accept.update(app, |root, cx| {
+                                root.shelf_accept_receive(&accept_id, cx);
+                            });
+                        },
+                    ));
+                    let decline_id = session.session_id.clone();
+                    let root_decline = self.root.clone();
+                    extras.push(action_button(
+                        "shelf-decline-receive",
+                        "拒绝",
+                        false,
+                        &p,
+                        move |_, _, app| {
+                            root_decline.update(app, |root, cx| {
+                                root.shelf_decline_receive(&decline_id, cx);
+                            });
+                        },
+                    ));
+                } else {
+                    let progress_label = percent
+                        .map_or_else(|| "接收中".to_owned(), |pct| format!("{pct:.0}%"));
+                    extras.push(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(design(13.)))
+                            .line_height(px(design(18.)))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(argb(p.accent_text))
+                            .child(progress_label)
+                            .into_any_element(),
+                    );
+                }
             }
             ShelfPhase::Done => {
                 let root_open = self.root.clone();

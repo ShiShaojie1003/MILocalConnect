@@ -45,6 +45,10 @@ pub struct TraySnapshot {
     pub connected: Vec<TrayDevice>,
     /// Newest three clipboard history entries.
     pub clipboard: Vec<TrayClipboard>,
+    /// Visible text of the latest manual「刷新设备」outcome.
+    pub refresh_text: Option<String>,
+    /// Whether a manual refresh is still waiting for results.
+    pub refreshing: bool,
 }
 
 /// Non-activating GPUI tray flyout.
@@ -175,6 +179,39 @@ impl Render for TrayPanelView {
             .child(lab::pill(&format!("{device_count} 台"), &p))
             .child(refresh)
             .child(close);
+        // Visible outcome of the latest「刷新设备」request: shown directly
+        // under the header so a click never appears to do nothing.
+        let refresh_row = snapshot.refresh_text.clone().map(|text| {
+            div()
+                .id("tray-refresh-result")
+                .debug_selector(|| "tray-refresh-result".into())
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .w(px(6.))
+                        .h(px(6.))
+                        .rounded_full()
+                        .bg(argb(if snapshot.refreshing {
+                            p.accent
+                        } else {
+                            p.muted()
+                        })),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(px(ui::CAPTION.size))
+                        .line_height(px(ui::CAPTION.line))
+                        .text_color(argb(p.muted()))
+                        .child(text),
+                )
+                .into_any_element()
+        });
 
         // Dual-protocol radar; clicking a node hides the flyout and picks
         // files to send straight to that device.
@@ -473,6 +510,7 @@ impl Render for TrayPanelView {
                     // 16 px visual inset: 8 px drag handle + 8 px here.
                     .pt(px(8.))
                     .child(header)
+                    .children(refresh_row)
                     .child(
                         div()
                             .id("tray-body")

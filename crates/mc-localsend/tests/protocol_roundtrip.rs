@@ -1,8 +1,9 @@
 //! End-to-end `LocalSend` tests over real loopback TLS sockets.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mc_localsend::http::{BodySource, CancelToken, ClientRequest};
 use mc_localsend::identity::load_or_create;
@@ -33,6 +34,7 @@ fn sender_upload_is_accepted_and_saved_over_pinned_tls() {
             data_dir: data,
             port: 0,
             discovery: false,
+            ..LocalSendConfig::default()
         },
         event_tx,
     )
@@ -125,6 +127,7 @@ fn declined_request_is_rejected_and_leaves_no_file() {
             data_dir: root.join("data"),
             port: 0,
             discovery: false,
+            ..LocalSendConfig::default()
         },
         event_tx,
     )
@@ -197,6 +200,7 @@ fn wrong_pinned_fingerprint_aborts_tls_handshake() {
             data_dir: root.join("data"),
             port: 0,
             discovery: false,
+            ..LocalSendConfig::default()
         },
         event_tx,
     )
@@ -239,6 +243,7 @@ fn info_endpoint_describes_the_receiver() {
             data_dir: root.join("data"),
             port: 0,
             discovery: false,
+            ..LocalSendConfig::default()
         },
         event_tx,
     )
@@ -270,6 +275,211 @@ fn info_endpoint_describes_the_receiver() {
     let json = response.json().expect("json body");
     assert_eq!(json["alias"], "Info Device");
     assert_eq!(json["fingerprint"], service.fingerprint());
+    drop(service);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn auto_accept_policy_saves_without_manual_confirmation() {
+    let root = temp_dir("autoaccept");
+    let inbox = root.join("inbox");
+    let (event_tx, event_rx) = mpsc::channel::<LocalSendEvent>();
+    let service = LocalSendService::start(
+        &LocalSendConfig {
+            device_name: "Auto Receiver".to_owned(),
+            inbox_dir: inbox.clone(),
+            data_dir: root.join("data"),
+            port: 0,
+            discovery: false,
+            auto_accept: Some(Arc::new(|sender| sender.alias == "Auto Sender")),
+            ..LocalSendConfig::default()
+        },
+        event_tx,
+    )
+    .expect("receiver starts");
+
+    let source = root.join("auto.txt");
+    std::fs::write(&source, b"auto accepted body").unwrap();
+    let target = SendTarget {
+        ip: "127.0.0.1".to_owned(),
+        port: service.port(),
+        protocol: "https".to_owned(),
+        fingerprint: Some(service.fingerprint().to_owned()),
+    };
+    let sender_data = root.join("sender-data");
+    let sender_identity = load_or_create(&sender_data.join("identity")).unwrap();
+    let info = build_info_ex(
+        "Auto Sender",
+        &sender_identity.fingerprint,
+        service.port(),
+        false,
+        "Windows",
+        "desktop",
+        "https",
+    );
+    let send_root = root.clone();
+    let handle = std::thread::spawn(move || {
+        send_files(SendParams {
+            target,
+            paths: vec![source],
+            info,
+            identity: Some(sender_identity),
+            cancel: CancelToken::new(),
+            on_state: Box::new(|_| {}),
+            concurrency: 1,
+            tmp_root: Some(send_root.join("send-tmp")),
+            prepare_timeout: Duration::from_secs(10),
+            create_checksums: true,
+        })
+    });
+
+    let mut done = false;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        match event_rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(LocalSendEvent::ReceiveDone(session)) => {
+                assert_eq!(session.files[0].file_name, "auto.txt");
+                done = true;
+                break;
+            }
+            Ok(_) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let final_snapshot = handle.join().expect("sender thread");
+    assert!(done, "auto-accepted session must complete without manual accept");
+    assert_eq!(final_snapshot.phase, "completed");
+    assert_eq!(
+        std::fs::read(inbox.join("auto.txt")).unwrap(),
+        b"auto accepted body"
+    );
+    drop(service);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn prepare_request(
+    port: u16,
+    fingerprint: &str,
+    identity: &mc_localsend::identity::Identity,
+    body: &[u8],
+) -> u16 {
+    let headers = [("Content-Type", "application/json")];
+    let request = ClientRequest {
+        protocol: "https",
+        ip: "127.0.0.1",
+        port,
+        method: "POST",
+        path_and_query: "/api/localsend/v2/prepare-upload",
+        headers: &headers,
+        body: BodySource::Bytes(body),
+        timeout: Duration::from_secs(10),
+        identity: Some(identity),
+        expected_fingerprint: Some(fingerprint),
+        captured_fingerprint: None,
+        cancel: None,
+        max_response: 1024 * 1024,
+        on_progress: None,
+    };
+    http::request(&request)
+        .expect("prepare request reaches receiver")
+        .status
+}
+
+#[test]
+fn newer_pending_request_supersedes_stale_one() {
+    let root = temp_dir("supersede");
+    let inbox = root.join("inbox");
+    let (event_tx, event_rx) = mpsc::channel::<LocalSendEvent>();
+    let service = LocalSendService::start(
+        &LocalSendConfig {
+            device_name: "Retry Receiver".to_owned(),
+            inbox_dir: inbox.clone(),
+            data_dir: root.join("data"),
+            port: 0,
+            discovery: false,
+            ..LocalSendConfig::default()
+        },
+        event_tx,
+    )
+    .expect("receiver starts");
+    let client_identity = load_or_create(&root.join("client")).unwrap();
+    let info = build_info_ex(
+        "Retry Sender",
+        &client_identity.fingerprint,
+        1,
+        false,
+        "Windows",
+        "desktop",
+        "https",
+    );
+    let body = serde_json::to_vec(&json!({
+        "info": info,
+        "files": {
+            "f1": {"id": "f1", "fileName": "retry.txt", "size": 3, "fileType": "text/plain"}
+        }
+    }))
+    .unwrap();
+    let port = service.port();
+    let fingerprint = service.fingerprint().to_owned();
+
+    let first_identity = client_identity.clone();
+    let first_fp = fingerprint.clone();
+    let first_body = body.clone();
+    let first = std::thread::spawn(move || {
+        prepare_request(port, &first_fp, &first_identity, &first_body)
+    });
+
+    // Wait until the first prepare-upload is parked on the user decision.
+    let first_session = loop {
+        match event_rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(LocalSendEvent::Incoming(session)) => break session,
+            Ok(_) => {}
+            Err(_) => panic!("first prepare-upload never became incoming"),
+        }
+    };
+
+    // The phone retries with a fresh prepare-upload from the same sender while
+    // the first request is still waiting; the stale one must be superseded
+    // instead of making the retry fail with 409.
+    let second_identity = client_identity.clone();
+    let second_fp = fingerprint.clone();
+    let second_body = body.clone();
+    let second = std::thread::spawn(move || {
+        prepare_request(port, &second_fp, &second_identity, &second_body)
+    });
+
+    let mut second_session = None;
+    let mut first_removed = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && !(second_session.is_some() && first_removed) {
+        match event_rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(LocalSendEvent::Incoming(session))
+                if session.session_id != first_session.session_id =>
+            {
+                second_session = Some(session);
+            }
+            Ok(LocalSendEvent::ReceiveRemoved(session))
+                if session.session_id == first_session.session_id =>
+            {
+                first_removed = true;
+            }
+            Ok(_) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let second_session = second_session.expect("retry must become the new incoming session");
+    assert!(first_removed, "superseded pending session must be removed");
+    assert!(service.decline(&second_session.session_id));
+
+    let first_response = first.join().expect("first request thread");
+    let second_response = second.join().expect("second request thread");
+    // The stale request must be rejected without a session token; the retry is
+    // the only request the receiver waits on.
+    assert_eq!(first_response, 403);
+    assert_eq!(second_response, 403);
+    assert!(!inbox.join("retry.txt").exists());
     drop(service);
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -18,6 +18,7 @@
 //!         data_dir: PathBuf::from("localsend-data"),
 //!         port: 53317,
 //!         discovery: true,
+//!         ..LocalSendConfig::default()
 //!     },
 //!     events_tx,
 //! );
@@ -52,6 +53,8 @@ use crate::server::{Server, ServerControl, ServerEvent, ServerSettings, SessionS
 
 pub use crate::protocol::{DeviceInfo, PROTOCOL_VERSION};
 pub use crate::sender::SendFileState;
+/// Callback deciding whether an incoming sender is accepted without asking.
+pub use crate::server::AutoAcceptFn;
 
 /// Crate name, used by `mcl crates` to describe the crate inventory.
 pub const CRATE: &str = "mc-localsend";
@@ -59,10 +62,14 @@ pub const CRATE: &str = "mc-localsend";
 pub const ROLE: &str = "LocalSend v2 discovery, HTTPS/HTTP receiver, sender and transfer model.";
 
 /// Configuration for [`LocalSendService`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct LocalSendConfig {
     /// Device name advertised to peers.
     pub device_name: String,
+    /// Device model advertised to peers (e.g. `Windows`, `MacBook Pro`).
+    pub device_model: String,
+    /// Device type advertised to peers: `mobile`, `desktop`, `web` or `headless`.
+    pub device_type: String,
     /// Directory received files are saved to.
     pub inbox_dir: PathBuf,
     /// Directory holding the device identity and temporary uploads.
@@ -71,6 +78,75 @@ pub struct LocalSendConfig {
     pub port: u16,
     /// Whether UDP multicast discovery/announcements are enabled.
     pub discovery: bool,
+    /// Advertise HTTPS (`true`) or plain HTTP (`false`) to peers.
+    pub encrypt: bool,
+    /// Optional PIN required by `/prepare-upload`.
+    pub pin: Option<String>,
+    /// Verify SHA-256 checksums when the sender provides one.
+    pub verify_checksums: bool,
+    /// Send SHA-256 checksums for outgoing files.
+    pub create_checksums: bool,
+    /// Accepts matching senders without asking. `None` asks the user.
+    pub auto_accept: Option<AutoAcceptFn>,
+}
+
+impl Default for LocalSendConfig {
+    fn default() -> Self {
+        Self {
+            device_name: "LocalSend".to_owned(),
+            device_model: "Windows".to_owned(),
+            device_type: "desktop".to_owned(),
+            inbox_dir: PathBuf::from("Downloads"),
+            data_dir: PathBuf::from("localsend-data"),
+            port: DEFAULT_PORT,
+            discovery: true,
+            encrypt: true,
+            pin: None,
+            verify_checksums: true,
+            create_checksums: false,
+            auto_accept: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for LocalSendConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LocalSendConfig")
+            .field("device_name", &self.device_name)
+            .field("device_model", &self.device_model)
+            .field("device_type", &self.device_type)
+            .field("inbox_dir", &self.inbox_dir)
+            .field("data_dir", &self.data_dir)
+            .field("port", &self.port)
+            .field("discovery", &self.discovery)
+            .field("encrypt", &self.encrypt)
+            .field("pin", &self.pin.as_ref().map(|_| "***"))
+            .field("verify_checksums", &self.verify_checksums)
+            .field("create_checksums", &self.create_checksums)
+            .field("auto_accept", &self.auto_accept.is_some())
+            .finish()
+    }
+}
+
+/// Mutable receiver policy shared with the running server closure.
+#[derive(Clone)]
+struct ReceiveRuntime {
+    download_dir: PathBuf,
+    pin: Option<String>,
+    verify_checksums: bool,
+    auto_accept: Option<AutoAcceptFn>,
+}
+
+impl ReceiveRuntime {
+    fn settings(&self) -> ServerSettings {
+        ServerSettings {
+            download_dir: self.download_dir.clone(),
+            pin: self.pin.clone(),
+            verify_checksums: self.verify_checksums,
+            auto_accept: self.auto_accept.clone(),
+        }
+    }
 }
 
 /// Events emitted by the `LocalSend` service.
@@ -116,7 +192,8 @@ pub struct LocalSendService {
     identity: Identity,
     info: Arc<Mutex<Value>>,
     port: u16,
-    inbox: Arc<Mutex<PathBuf>>,
+    receive: Arc<Mutex<ReceiveRuntime>>,
+    create_checksums: Arc<AtomicBool>,
     server: Mutex<Option<Server>>,
     control: ServerControl,
     discovery: Mutex<Option<Discovery>>,
@@ -145,32 +222,42 @@ impl LocalSendService {
         let identity = crate::identity::load_or_create(&config.data_dir.join("identity"))?;
         let temp_root = config.data_dir.join("tmp");
         let _ = std::fs::create_dir_all(&temp_root);
-        let inbox = Arc::new(Mutex::new(config.inbox_dir.clone()));
+        let receive = Arc::new(Mutex::new(ReceiveRuntime {
+            download_dir: config.inbox_dir.clone(),
+            pin: config.pin.clone().filter(|pin| !pin.is_empty()),
+            verify_checksums: config.verify_checksums,
+            auto_accept: config.auto_accept.clone(),
+        }));
+        let create_checksums = Arc::new(AtomicBool::new(config.create_checksums));
+        let device_type = if crate::protocol::is_valid_device_type(&config.device_type) {
+            config.device_type.as_str()
+        } else {
+            "desktop"
+        };
+        let protocol = if config.encrypt { "https" } else { "http" };
 
         let info = Arc::new(Mutex::new(build_info_ex(
             &config.device_name,
             &identity.fingerprint,
             0,
             false,
-            "Windows",
-            "desktop",
-            "https",
+            &config.device_model,
+            device_type,
+            protocol,
         )));
 
         let (server_tx, server_rx) = mpsc::channel::<ServerEvent>();
-        let settings_inbox = Arc::clone(&inbox);
+        let settings_receive = Arc::clone(&receive);
         let settings_info = Arc::clone(&info);
         let preferred = if config.port == 0 { 0 } else { config.port };
         let (server, bound_port) = start_server_with_fallback(
             &identity,
             &server_tx,
-            move || ServerSettings {
-                download_dir: settings_inbox
+            move || {
+                settings_receive
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone(),
-                pin: None,
-                verify_checksums: true,
+                    .settings()
             },
             move || {
                 settings_info
@@ -212,6 +299,9 @@ impl LocalSendService {
                         ServerEvent::SessionDone(snapshot) => LocalSendEvent::ReceiveDone(snapshot),
                         ServerEvent::SessionRemoved(snapshot) => {
                             LocalSendEvent::ReceiveRemoved(snapshot)
+                        }
+                        ServerEvent::Log { level, message } => {
+                            LocalSendEvent::Log { level, message }
                         }
                     };
                     if forwarder_events.send(mapped).is_err() {
@@ -265,7 +355,8 @@ impl LocalSendService {
             identity,
             info,
             port,
-            inbox,
+            receive,
+            create_checksums,
             server: Mutex::new(Some(server)),
             control,
             discovery: Mutex::new(discovery_worker),
@@ -301,10 +392,39 @@ impl LocalSendService {
 
     /// Updates the receive directory used by future uploads.
     pub fn set_inbox_dir(&self, path: PathBuf) {
-        *self
-            .inbox
+        self.receive
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = path;
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .download_dir = path;
+    }
+
+    /// Updates the PIN required by `/prepare-upload` (`None` disables it).
+    pub fn set_pin(&self, pin: Option<String>) {
+        self.receive
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pin = pin.filter(|pin| !pin.is_empty());
+    }
+
+    /// Enables or disables SHA-256 verification of incoming files.
+    pub fn set_verify_checksums(&self, verify: bool) {
+        self.receive
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .verify_checksums = verify;
+    }
+
+    /// Installs or removes the Quick Save auto-accept policy.
+    pub fn set_auto_accept(&self, policy: Option<AutoAcceptFn>) {
+        self.receive
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .auto_accept = policy;
+    }
+
+    /// Enables or disables SHA-256 checksums for outgoing files.
+    pub fn set_create_checksums(&self, create: bool) {
+        self.create_checksums.store(create, Ordering::SeqCst);
     }
 
     /// Sends a multicast announcement burst asking peers to identify.
@@ -361,6 +481,7 @@ impl LocalSendService {
         let tokens = Arc::clone(&self.send_tokens);
         let temp_root = self.temp_root.clone();
         let local_paths = paths.clone();
+        let create_checksums = self.create_checksums.load(Ordering::SeqCst);
         let spawn = thread::Builder::new()
             .name("mcl-localsend-send".to_owned())
             .spawn(move || {
@@ -381,7 +502,7 @@ impl LocalSendService {
                     concurrency: 4,
                     tmp_root: Some(temp_root),
                     prepare_timeout: Duration::from_secs(300),
-                    create_checksums: false,
+                    create_checksums,
                 };
                 let snapshot = send_files(params);
                 tokens

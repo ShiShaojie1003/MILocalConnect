@@ -2733,6 +2733,8 @@ pub mod lab {
             "eye" => "icons/lab-eye.svg",
             "menu" => "icons/lab-menu.svg",
             "refresh" => "icons/lab-refresh.svg",
+            "star" => "icons/lab-star.svg",
+            "star-filled" => "icons/lab-star-filled.svg",
             _ => "icons/lab-file.svg",
         };
         svg_icon(path, size, colour)

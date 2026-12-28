@@ -219,9 +219,11 @@ pub struct Service {
     peer_snapshot: Arc<Mutex<PeerSnapshot>>,
     /// Monotonic epoch for `PeerSnapshot` timestamps.
     started_at: Instant,
-    /// Set while a discovery round or a send is running, so the UI can
-    /// refuse to stack a second one on top.
-    busy: Arc<AtomicBool>,
+    /// Set while a discovery round is running, so a second round is refused
+    /// without blocking outbound sends (which use `send_busy` instead).
+    discovery_busy: Arc<AtomicBool>,
+    /// Set while an outbound send is running.
+    send_busy: Arc<AtomicBool>,
     /// The next discovery round replaces the visible snapshot instead of
     /// retaining recently seen peers (manual refresh button).
     strict_discovery: bool,
@@ -272,6 +274,15 @@ fn queue_event(events: &Mutex<Vec<QueuedEvent>>, generation: Option<u64>, event:
     }
 }
 
+/// Clears a busy flag when its worker finishes, panics, or unwinds.
+struct BusyGuard(Arc<AtomicBool>);
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Whether `ip` belongs to this host and therefore cannot be a remote peer.
 ///
 /// Discovery on a multi-homed or VPN host can hear our own advertisement (or
@@ -297,7 +308,8 @@ impl Service {
             use_account: true,
             peer_snapshot: Arc::new(Mutex::new(PeerSnapshot::default())),
             started_at: Instant::now(),
-            busy: Arc::new(AtomicBool::new(false)),
+            discovery_busy: Arc::new(AtomicBool::new(false)),
+            send_busy: Arc::new(AtomicBool::new(false)),
             strict_discovery: false,
             commands: None,
             listen_port: Arc::new(AtomicU16::new(0)),
@@ -611,12 +623,12 @@ impl Service {
         let Some((Some(identity), _)) = Some(self.identity.clone()) else {
             return false;
         };
-        if self.busy.swap(true, Ordering::SeqCst) {
+        if self.discovery_busy.swap(true, Ordering::SeqCst) {
             return false;
         }
         let strict = std::mem::take(&mut self.strict_discovery);
         let events = Arc::clone(&self.events);
-        let busy = Arc::clone(&self.busy);
+        let busy = Arc::clone(&self.discovery_busy);
         let snapshot = Arc::clone(&self.peer_snapshot);
         let started_at = self.started_at;
         let account = self.account_hash();
@@ -628,13 +640,23 @@ impl Service {
         let spawned = thread::Builder::new()
             .name("mcl-discover".to_owned())
             .spawn(move || {
+                // Released on every exit path, including a panic in the scan.
+                let _busy_guard = BusyGuard(busy);
                 let non_zero =
                     (!account.is_empty() && account != "0000").then_some(account.as_str());
                 // Run passive BLE scan in parallel with the 3-second mDNS browse.
-                let ble_handle = thread::Builder::new()
+                // A wedged Bluetooth stack must never hold the round (and the
+                // busy flag) forever, so the result is awaited with a bounded
+                // timeout instead of joining the scan thread unconditionally.
+                let (ble_tx, ble_rx) = std::sync::mpsc::channel();
+                let ble_started = Instant::now();
+                let ble_spawned = thread::Builder::new()
                     .name("mcl-ble-scan".to_owned())
-                    .spawn(|| crate::ble::scan_fc66(Duration::from_millis(2500)))
-                    .ok();
+                    .spawn(move || {
+                        let hints = crate::ble::scan_fc66(Duration::from_millis(2500));
+                        let _ = ble_tx.send(hints);
+                    })
+                    .is_ok();
                 let mdns_peers: Vec<DiscoveredPeer> =
                     native_send::discover_peers(identity, non_zero, Duration::from_secs(3))
                         .unwrap_or_else(|error| {
@@ -648,9 +670,14 @@ impl Service {
                         .into_iter()
                         .filter(|peer| !peer_is_local(&peer.ip, &local_ips))
                         .collect();
-                let ble_hints: Vec<mc_ble::BleHint> = ble_handle
-                    .and_then(|handle| handle.join().ok())
-                    .unwrap_or_default()
+                let ble_hints: Vec<mc_ble::BleHint> = if ble_spawned {
+                    let remaining =
+                        Duration::from_millis(3200).saturating_sub(ble_started.elapsed());
+                    ble_rx.recv_timeout(remaining).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let ble_hints: Vec<mc_ble::BleHint> = ble_hints
                     .into_iter()
                     .filter(|hint| !local_ips.contains(&IpAddr::V4(hint.ip)))
                     .collect();
@@ -681,17 +708,49 @@ impl Service {
                     fresh.extend(probed);
                 }
 
-                if !fresh.is_empty() {
+                let fresh_is_empty = fresh.is_empty();
+                if !fresh_is_empty {
                     let _ = native_send::save_cached_peers(&cache_path, &fresh);
                 }
 
                 let mut merged = if let Ok(mut guard) = snapshot.lock() {
-                    let ttl = if strict { Some(0.0) } else { None };
-                    guard.refresh(fresh, started_at.elapsed().as_secs_f64(), ttl);
-                    guard
-                        .peers
-                        .retain(|peer| !peer_is_local(&peer.ip, &local_ips));
-                    guard.peers.clone()
+                    let now = started_at.elapsed().as_secs_f64();
+                    if strict {
+                        let previous = guard.peers.clone();
+                        if fresh_is_empty {
+                            // Nothing answered this round: keep the last good
+                            // list instead of blanking the radar for one
+                            // missed mDNS/BLE pass.
+                            previous
+                        } else {
+                            // A strict refresh replaces the discovered set with
+                            // this round's results, but manually verified and
+                            // connected endpoints are not discovery results and
+                            // must survive a round that missed them.
+                            guard.refresh(fresh, now, Some(0.0));
+                            guard
+                                .peers
+                                .retain(|peer| !peer_is_local(&peer.ip, &local_ips));
+                            let refreshed = guard.peers.clone();
+                            guard.peers =
+                                mc_core::peers::overlay_verified_peers(refreshed, &previous);
+                            guard
+                                .peers
+                                .retain(|peer| !peer_is_local(&peer.ip, &local_ips));
+                            let seen: Vec<String> =
+                                guard.peers.iter().map(|peer| peer.did.clone()).collect();
+                            for did in seen {
+                                guard.last_seen.insert(did, now);
+                            }
+                            guard.peers.clone()
+                        }
+                    } else {
+                        guard.refresh(fresh, now, None);
+                        guard
+                            .peers
+                            .retain(|peer| !peer_is_local(&peer.ip, &local_ips));
+                        guard.peers.clone()
+                    }
                 } else {
                     sort_peers(&mut fresh);
                     fresh
@@ -715,10 +774,9 @@ impl Service {
                     None,
                     ServiceEvent::PeersDiscovered { peers: discovered },
                 );
-                busy.store(false, Ordering::SeqCst);
             });
         if spawned.is_err() {
-            self.busy.store(false, Ordering::SeqCst);
+            self.discovery_busy.store(false, Ordering::SeqCst);
             return false;
         }
         true
@@ -830,23 +888,23 @@ impl Service {
     ///
     /// The transfer runs on its own thread and reports `SendFinished` or
     /// `SendFailed` tagged with the returned request id. Refuses to start
-    /// while another job holds the busy flag.
+    /// while another outbound send is still running.
     pub fn send(&mut self, peer: &Discovered, files: Vec<PathBuf>) -> Option<u64> {
         let identity = self.identity.0?;
         if files.is_empty() {
             return None;
         }
-        if self.busy.swap(true, Ordering::SeqCst) {
+        if self.send_busy.swap(true, Ordering::SeqCst) {
             return None;
         }
         let Ok(addr) = format!("{}:{}", peer.ip, peer.port).parse() else {
-            self.busy.store(false, Ordering::SeqCst);
+            self.send_busy.store(false, Ordering::SeqCst);
             return None;
         };
         self.next_send_id = self.next_send_id.wrapping_add(1).max(1);
         let request_id = self.next_send_id;
         let events = Arc::clone(&self.events);
-        let busy = Arc::clone(&self.busy);
+        let busy = Arc::clone(&self.send_busy);
         let bundle = if self.use_account {
             mc_identity::cloud_cert::IdentityCertBundle::load(
                 &mc_identity::cloud_cert::IdentityCertBundle::default_path(),
@@ -860,6 +918,7 @@ impl Service {
         let spawned = thread::Builder::new()
             .name("mcl-native-send".to_owned())
             .spawn(move || {
+                let _busy_guard = BusyGuard(busy);
                 let options = native_send::SendOptions {
                     identity,
                     name,
@@ -889,19 +948,19 @@ impl Service {
                         },
                     ),
                 }
-                busy.store(false, Ordering::SeqCst);
             });
         if spawned.is_err() {
-            self.busy.store(false, Ordering::SeqCst);
+            self.send_busy.store(false, Ordering::SeqCst);
             return None;
         }
         Some(request_id)
     }
 
-    /// Whether a discovery round or a send is running.
+    /// Whether an outbound send is running. Discovery rounds no longer set
+    /// this flag, so a background mDNS/BLE refresh never blocks sending.
     #[must_use]
     pub fn is_busy(&self) -> bool {
-        self.busy.load(Ordering::SeqCst)
+        self.send_busy.load(Ordering::SeqCst)
     }
 
     /// Takes every queued event.

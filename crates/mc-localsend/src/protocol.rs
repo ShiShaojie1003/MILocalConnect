@@ -130,7 +130,8 @@ pub fn build_info_ex(
     })
 }
 
-fn is_valid_device_type(value: &str) -> bool {
+/// Returns whether `value` is a device type understood by the protocol.
+pub fn is_valid_device_type(value: &str) -> bool {
     matches!(value, "mobile" | "desktop" | "web" | "headless" | "server")
 }
 

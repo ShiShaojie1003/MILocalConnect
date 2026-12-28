@@ -110,6 +110,10 @@ impl gpui::AssetSource for Icons {
             "icons/lab-refresh.svg" => include_bytes!("../assets/icons/lab-refresh.svg"),
             "icons/lab-send.svg" => include_bytes!("../assets/icons/lab-send.svg"),
             "icons/lab-settings.svg" => include_bytes!("../assets/icons/lab-settings.svg"),
+            "icons/lab-star.svg" => include_bytes!("../assets/icons/lab-star.svg"),
+            "icons/lab-star-filled.svg" => {
+                include_bytes!("../assets/icons/lab-star-filled.svg")
+            }
             "icons/lab-tablet.svg" => include_bytes!("../assets/icons/lab-tablet.svg"),
             _ => return Ok(None),
         };
