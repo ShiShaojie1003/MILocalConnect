@@ -573,6 +573,19 @@ static NATIVE_DIALOG_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// The delayed idle trim backs out when this becomes non-zero again.
 static MEDIA_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
+/// Delay before an automatic receiver restart: 1s, 2s, 4s, 8s, 16s, then 30s.
+fn receiver_restart_delay(attempts: u32) -> Duration {
+    let seconds = match attempts {
+        0 | 1 => 1,
+        2 => 2,
+        3 => 4,
+        4 => 8,
+        5 => 16,
+        _ => 30,
+    };
+    Duration::from_secs(seconds)
+}
+
 /// Drops the idle working set while the tray app is not showing any window.
 ///
 /// The decoder frees the driver-owned buffers through `IDXGIDevice3::Trim`;
@@ -663,6 +676,17 @@ pub struct RootView {
     strict_peer_refresh: bool,
     /// Next periodic peer refresh while clipboard/notification sync is enabled.
     next_mesh_discovery_at: Option<Instant>,
+    /// Whether the receiver should be running. Set when the user or autostart
+    /// brings it up and cleared only by an explicit stop, so a worker that
+    /// vanishes unexpectedly is restarted without resurrecting a user stop.
+    receiver_desired: bool,
+    /// Set once a vanished worker has been noticed and the automatic restart
+    /// cycle is active; cleared when the fresh worker reports `Started`.
+    receiver_down: bool,
+    /// When the next automatic restart attempt is due.
+    receiver_restart_at: Option<Instant>,
+    /// Consecutive automatic restart attempts, for capped backoff.
+    receiver_restart_attempts: u32,
     /// Hover flags for Fluent fade transitions, keyed by element name.
     hovered: std::cell::RefCell<std::collections::HashMap<String, ui::HoverFlag>>,
 
@@ -1242,6 +1266,10 @@ impl RootView {
             discovering: false,
             strict_peer_refresh: false,
             next_mesh_discovery_at: None,
+            receiver_desired: false,
+            receiver_down: false,
+            receiver_restart_at: None,
+            receiver_restart_attempts: 0,
             hovered: std::cell::RefCell::new(std::collections::HashMap::new()),
             tab_previous: Tab::Share,
             tab_epoch: 0,
@@ -3615,6 +3643,7 @@ impl RootView {
             self.push_log(LogEntry::warn("接收服务已在测试中停用，未启动"));
             return;
         }
+        self.receiver_desired = true;
         match self.service.start(
             &self.settings.device_name,
             self.settings.inbox_dir(),
@@ -3738,6 +3767,9 @@ impl RootView {
                     account_hash,
                 } => {
                     self.status = Status::Running(port);
+                    self.receiver_down = false;
+                    self.receiver_restart_at = None;
+                    self.receiver_restart_attempts = 0;
                     self.did = did;
                     self.account_hash = account_hash;
                     // The identity is registered by now, so the device list
@@ -4218,13 +4250,48 @@ impl RootView {
             ));
             changed = true;
         }
-        if !self.demo && self.status != Status::Stopped && !self.service.is_running() {
-            // The worker can also disappear without its final event (for
-            // example if it panics before reporting). Never leave the header
-            // claiming a receiver is running when the thread is already gone.
-            self.reset_service_runtime();
-            self.push_log(LogEntry::warn("接收服务线程已退出"));
+        // A worker that exits without being asked to (panic, receiver error,
+        // or a final event lost on the way) must not leave the receiver offline
+        // until the user notices hours later. Reconcile the UI, then bring the
+        // receiver back with a capped backoff. `receiver_desired` is only set
+        // by an explicit start/autostart and cleared by an explicit stop, so a
+        // user-requested stop never resurrects itself.
+        // The header must be reconciled whenever it claims a receiver that is
+        // gone, even if this view never asked for one. Automatic restart is
+        // additionally gated on `receiver_desired`.
+        let worker_gone = !self.demo
+            && !self.service.is_running()
+            && (self.status != Status::Stopped || self.receiver_desired);
+        if worker_gone && !self.receiver_down {
+            if self.status != Status::Stopped {
+                self.reset_service_runtime();
+            }
+            self.receiver_restart_attempts = 0;
+            self.receiver_restart_at = None;
+            if self.receiver_desired {
+                self.receiver_down = true;
+                self.receiver_restart_at = Some(Instant::now() + receiver_restart_delay(0));
+                self.push_log(LogEntry::warn("接收服务线程已退出，1 秒后自动重启"));
+            }
             changed = true;
+        } else if worker_gone
+            && self.receiver_down
+            && self
+                .receiver_restart_at
+                .map_or(true, |at| Instant::now() >= at)
+        {
+            self.receiver_restart_attempts = self.receiver_restart_attempts.saturating_add(1);
+            self.receiver_restart_at = None;
+            self.push_log(LogEntry::info(format!(
+                "正在自动重启接收服务（第 {} 次）",
+                self.receiver_restart_attempts
+            )));
+            self.start_service();
+            changed = true;
+            if !self.service.is_running() {
+                self.receiver_restart_at =
+                    Some(Instant::now() + receiver_restart_delay(self.receiver_restart_attempts));
+            }
         }
         if self.service.is_running()
             && (self.settings.clipboard || self.settings.notification_sync)
@@ -4289,6 +4356,10 @@ impl RootView {
         if self.status != Status::Stopped {
             self.service.stop();
             self.status = Status::Stopped;
+            self.receiver_desired = false;
+            self.receiver_down = false;
+            self.receiver_restart_at = None;
+            self.receiver_restart_attempts = 0;
             self.log.push(LogEntry::info("正在停止服务…"));
         } else {
             // The button is showing "启动", so it must always create a fresh
@@ -10316,6 +10387,66 @@ mod headless {
         assert!(reconciled.4.is_empty());
         assert!(!reconciled.5, "a dead worker must no longer show as online");
         assert_fixed_frame(&mut panel);
+    }
+
+    #[test]
+    fn vanished_worker_restarts_with_capped_backoff_until_it_comes_back() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Dark);
+        panel.with(|view, _| {
+            view.status = Status::Running(60562);
+            view.receiver_desired = true;
+            assert!(view.poll());
+            assert_eq!(view.status, Status::Stopped);
+            assert!(view.receiver_down);
+            assert_eq!(view.receiver_restart_attempts, 0);
+            assert!(view.receiver_restart_at.is_some());
+            assert!(view
+                .log
+                .iter()
+                .any(|entry| entry.message.contains("接收服务线程已退出，1 秒后自动重启")));
+
+            // Attempt 1 becomes due.
+            view.receiver_restart_at = Some(Instant::now() - Duration::from_millis(10));
+            assert!(view.poll());
+            assert_eq!(view.receiver_restart_attempts, 1);
+            assert!(view.receiver_down);
+            assert!(view.receiver_restart_at.is_some());
+            assert!(view
+                .log
+                .iter()
+                .any(|entry| entry.message.contains("正在自动重启接收服务（第 1 次）")));
+
+            // Attempt 2 is still pending until its backoff elapses.
+            let due_later = view.receiver_restart_at;
+            assert!(!view.poll());
+            assert_eq!(view.receiver_restart_attempts, 1);
+            assert_eq!(view.receiver_restart_at, due_later);
+
+            view.receiver_restart_at = Some(Instant::now() - Duration::from_millis(10));
+            assert!(view.poll());
+            assert_eq!(view.receiver_restart_attempts, 2);
+            let later = view
+                .receiver_restart_at
+                .expect("backoff schedules the next attempt while the worker is still down");
+            assert!(
+                later.saturating_duration_since(Instant::now()) > Duration::from_millis(900),
+                "backoff should grow past the first 1s step"
+            );
+        });
+    }
+
+    #[test]
+    fn explicit_stop_does_not_schedule_an_automatic_restart() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Dark);
+        panel.with(|view, _| {
+            view.status = Status::Stopped;
+            view.receiver_desired = false;
+            view.receiver_down = false;
+            view.receiver_restart_at = None;
+            assert!(!view.poll());
+            assert!(view.receiver_restart_at.is_none());
+            assert!(!view.receiver_down);
+        });
     }
 
     #[test]

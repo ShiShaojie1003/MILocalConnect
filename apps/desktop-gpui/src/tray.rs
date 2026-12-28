@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU8, AtomicU64, Ordering};
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -21,12 +21,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DispatchMessageW, EnumWindows, FindWindowW, GetClientRect, GetCursorPos, GetForegroundWindow,
     GetMessageW, GetWindowRect, GetWindowThreadProcessId, HICON, HWND_NOTOPMOST, HWND_TOPMOST,
-    IDI_APPLICATION, IsWindowVisible, LoadIconW, PostMessageW, RegisterClassW,
+    IDI_APPLICATION, IsWindowVisible, KillTimer, LoadIconW, PostMessageW, RegisterClassW,
+    RegisterWindowMessageW, SetTimer,
     SPI_GETCLIENTAREAANIMATION, SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetWindowPos, ShowWindow,
     SystemParametersInfoW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_LBUTTONUP,
-    WM_RBUTTONUP, WNDCLASSW,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -68,6 +69,19 @@ const WM_POWERBROADCAST: u32 = 0x0218;
 const PBT_APMRESUMESUSPEND: usize = 0x0007;
 /// System resumed automatically from a low-power state.
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+/// Periodic health-check timer id on the tray host window.
+const TRAY_HEALTH_TIMER: usize = 0x4D43;
+/// How often the tray icon is checked for still being known to Explorer.
+const TRAY_HEALTH_INTERVAL_MS: u32 = 30_000;
+/// `TaskbarCreated` broadcast id registered at startup (0 until registered).
+static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+/// Owned HICON kept alive for the tray thread's lifetime so the icon can be
+/// re-registered without reloading it or leaking handles.
+static TRAY_ICON: AtomicIsize = AtomicIsize::new(0);
+/// Set while the icon is known to be missing so repeated health checks do not
+/// flood the log (an icon hidden in the overflow area can also make
+/// `Shell_NotifyIconGetRect` fail even though the icon is present).
+static TRAY_ICON_WARNED: AtomicBool = AtomicBool::new(false);
 /// Which resident tray surface the latest click asked to show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TrayFlyoutKind {
@@ -1222,26 +1236,28 @@ fn tray_thread() {
             None,
         )
         .expect("CreateWindowExW for tray host");
+        // Publish the host window immediately: even if the first icon
+        // registration fails, the message loop below keeps running and retries,
+        // and other threads may still reach the window.
+        TRAY_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+
+        // Explorer broadcasts TaskbarCreated after it (re)starts. Every
+        // notification-area icon registered with the old Explorer is dropped
+        // at that moment, so the tray must re-add its icon on that message.
+        let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
+        if taskbar_created == 0 {
+            eprintln!("[tray] 无法注册 TaskbarCreated 消息");
+        } else {
+            TASKBAR_CREATED_MSG.store(taskbar_created, Ordering::SeqCst);
+        }
 
         // The icon is already embedded in the executable's resources. Extract
         // it directly instead of requiring write access to AppData: read-only
         // or otherwise protected profiles must still get a working tray icon.
         let hicon = load_app_icon();
+        TRAY_ICON.store(hicon.0 as isize, Ordering::SeqCst);
 
-        let mut tips = [0_u16; 128];
-        for (slot, unit) in tips.iter_mut().zip("MILocalConnect".encode_utf16()) {
-            *slot = unit;
-        }
-        let mut nid = NOTIFYICONDATAW {
-            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: hwnd,
-            uID: 1,
-            uFlags: NOTIFY_ICON_DATA_FLAGS(NIF_MESSAGE.0 | NIF_ICON.0 | NIF_TIP.0),
-            uCallbackMessage: WM_TRAY_CALLBACK,
-            hIcon: HICON(hicon.0),
-            szTip: tips,
-            ..Default::default()
-        };
+        let nid = tray_icon_data(hwnd);
         // Explorer may still be bringing up the taskbar just after login, or
         // may briefly reject NIM_ADD right after a previous tray host exited.
         // Keep trying for a short while instead of giving up the icon (and
@@ -1258,10 +1274,27 @@ fn tray_thread() {
         }
         eprintln!("[tray] Shell_NotifyIconW = {:?}", added);
         if !added.as_bool() {
-            eprintln!("<- 托盘图标注册失败");
-            return;
+            // Never abandon the message loop: the periodic health timer below
+            // keeps retrying, and Explorer may not be ready yet (for example
+            // when autostarting at login) or may restart it later. Returning
+            // here is how the icon could stay missing for the whole session.
+            TRAY_ICON_WARNED.store(true, Ordering::SeqCst);
+            crate::logger::write_line(
+                "WARN",
+                "托盘图标注册失败（Shell_NotifyIconW），将定时重试直到成功",
+            );
+            eprintln!("<- 托盘图标注册失败，将定时重试");
+        } else {
+            TRAY_ICON_WARNED.store(false, Ordering::SeqCst);
         }
-        TRAY_HWND.store(hwnd.0 as isize, std::sync::atomic::Ordering::SeqCst);
+
+        // Periodic health check: Explorer can silently drop a notification
+        // icon (display/DPI changes, shell glitches, sleep/resume). Without a
+        // watchdog the icon disappears until the next restart.
+        if SetTimer(Some(hwnd), TRAY_HEALTH_TIMER, TRAY_HEALTH_INTERVAL_MS, None) == 0 {
+            crate::logger::write_line("WARN", "无法安装托盘图标健康检查定时器");
+            eprintln!("[tray] 无法安装托盘图标健康检查定时器");
+        }
 
         // The hidden OLE drop-target hot zone must live on this message-pumping
         // thread so Explorer/browser drags can reach it. Keep it alive until
@@ -1273,15 +1306,98 @@ fn tray_thread() {
         let _hotzone = hotzone;
 
         let mut msg = Default::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        loop {
+            let result = GetMessageW(&mut msg, None, 0, 0);
+            // 0 is WM_QUIT; -1 is a message-loop error. Both end the pump;
+            // treating -1 as "true" would spin forever.
+            if result.0 == 0 || result.0 == -1 {
+                break;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
         drop(_hotzone);
 
-        nid.uFlags = NOTIFY_ICON_DATA_FLAGS(NIF_MESSAGE.0);
-        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        let _ = KillTimer(Some(hwnd), TRAY_HEALTH_TIMER);
+        TRAY_HWND.store(0, Ordering::SeqCst);
+        TASKBAR_CREATED_MSG.store(0, Ordering::SeqCst);
+        let mut cleanup = nid;
+        cleanup.uFlags = NOTIFY_ICON_DATA_FLAGS(NIF_MESSAGE.0);
+        let _ = Shell_NotifyIconW(NIM_DELETE, &cleanup);
+        TRAY_ICON.store(0, Ordering::SeqCst);
         let _ = DestroyIcon(hicon);
+    }
+}
+
+/// Builds the notification-area data for the tray icon (uid 1).
+fn tray_icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
+    let mut tips = [0_u16; 128];
+    for (slot, unit) in tips.iter_mut().zip("MILocalConnect".encode_utf16()) {
+        *slot = unit;
+    }
+    let icon = TRAY_ICON.load(Ordering::SeqCst) as *mut core::ffi::c_void;
+    NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NOTIFY_ICON_DATA_FLAGS(NIF_MESSAGE.0 | NIF_ICON.0 | NIF_TIP.0),
+        uCallbackMessage: WM_TRAY_CALLBACK,
+        hIcon: HICON(icon),
+        szTip: tips,
+        ..Default::default()
+    }
+}
+
+/// Whether Explorer still knows about our notification-area icon.
+fn tray_icon_registered(hwnd: HWND) -> bool {
+    let id = NOTIFYICONIDENTIFIER {
+        cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        guidItem: Default::default(),
+    };
+    unsafe { Shell_NotifyIconGetRect(&id).is_ok() }
+}
+
+/// Adds or refreshes the tray icon with the current icon handle.
+fn add_tray_icon(hwnd: HWND) -> bool {
+    let nid = tray_icon_data(hwnd);
+    unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() }
+}
+
+/// Re-adds the icon after Explorer restarted its taskbar.
+fn handle_taskbar_created(hwnd: HWND) {
+    crate::logger::write_line("INFO", "收到 TaskbarCreated，资源管理器已重启，重新注册托盘图标");
+    TRAY_ICON_WARNED.store(false, Ordering::SeqCst);
+    if add_tray_icon(hwnd) {
+        crate::logger::write_line("INFO", "托盘图标已重新注册（资源管理器重启）");
+        eprintln!("[tray] 托盘图标已重新注册（资源管理器重启）");
+    } else {
+        TRAY_ICON_WARNED.store(true, Ordering::SeqCst);
+        crate::logger::write_line(
+            "WARN",
+            "托盘图标重新注册失败（资源管理器重启），将继续定时重试",
+        );
+    }
+}
+
+/// Periodic watchdog: re-add the icon if Explorer no longer lists it.
+fn check_tray_icon(hwnd: HWND) {
+    if tray_icon_registered(hwnd) {
+        TRAY_ICON_WARNED.store(false, Ordering::SeqCst);
+        return;
+    }
+    let first = !TRAY_ICON_WARNED.swap(true, Ordering::SeqCst);
+    if first {
+        crate::logger::write_line("WARN", "托盘图标已丢失（Shell_NotifyIconGetRect 查询不到），正在重新注册");
+    }
+    let added = add_tray_icon(hwnd);
+    if added {
+        if first {
+            crate::logger::write_line("INFO", "托盘图标已重新注册（健康检查）");
+        }
+    } else if first {
+        crate::logger::write_line("WARN", "托盘图标重新注册失败（健康检查），将继续定时重试");
     }
 }
 
@@ -1308,6 +1424,15 @@ unsafe extern "system" fn tray_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_TIMER && wparam.0 == TRAY_HEALTH_TIMER {
+        check_tray_icon(hwnd);
+        return LRESULT(0);
+    }
+    let taskbar_created = TASKBAR_CREATED_MSG.load(Ordering::SeqCst);
+    if taskbar_created != 0 && msg == taskbar_created {
+        handle_taskbar_created(hwnd);
+        return LRESULT(0);
+    }
     if msg == WM_SHELF_HIDE {
         SHELF_RELEASE_REQUESTED.store(true, Ordering::SeqCst);
         return LRESULT(0);
