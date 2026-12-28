@@ -6,6 +6,23 @@ MILocalConnect（原 MiConnectLite）的版本变更记录。格式参考 [Keep 
 
 > 项目已更名为 MILocalConnect，仓库迁移至 [ShiShaojie1003/MILocalConnect](https://github.com/ShiShaojie1003/MILocalConnect)。以下 0.2.1 及更早版本的发布说明、资产文件与下载链接保留原样，指向历史仓库 [CakeAL/mi-connect-lite](https://github.com/CakeAL/mi-connect-lite)。
 
+## [1.1.3] - 2026-12-28
+
+### Fixed
+
+- 修复长时间运行后托盘图标消失的问题：托盘线程首次注册失败时不再退出消息循环，改为定时重试；监听资源管理器的 `TaskbarCreated` 广播，在任务栏重启后自动重新注册图标；新增 30 秒健康检查，发现图标丢失时自动重新注册并写入日志。
+- 修复互传接收服务线程意外退出后一直无法连接的问题：后台检测到工作线程退出后会自动重启接收服务（1s→2s→4s→8s→16s→30s 退避），重新收到启动事件后重置退避计数；手动停止服务不会被自动重启。
+- 修复 `GetMessageW` 返回错误时托盘消息循环空转的问题。
+
+### 已知限制
+
+- 本次发布仅更新 Windows x86_64 客户端，macOS 端版本号仍为 0.3.0。
+
+### 下载
+
+- Windows 11（x86_64）：[MILocalConnect-1.1.3-windows-x86_64.zip](https://github.com/ShiShaojie1003/MILocalConnect/releases/download/v1.1.3/MILocalConnect-1.1.3-windows-x86_64.zip)
+- 校验文件：[SHA256SUMS.txt](https://github.com/ShiShaojie1003/MILocalConnect/releases/download/v1.1.3/SHA256SUMS.txt)
+
 ## [1.1.2] - 2026-12-25
 
 ### Added
