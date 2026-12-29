@@ -23,6 +23,10 @@ pub struct TrayDevice {
     pub xiaomi: bool,
     /// Whether this Xiaomi peer is known to be connected.
     pub connected: bool,
+    /// Whether this connected device can be cast to (phones/tablets only).
+    pub castable: bool,
+    /// Whether a LocalSend peer has not been refreshed recently.
+    pub offline: bool,
     /// Device type for the visual glyph.
     pub icon: ui::DeviceIcon,
 }
@@ -213,11 +217,18 @@ impl Render for TrayPanelView {
                 .into_any_element()
         });
 
-        // Dual-protocol radar; clicking a node hides the flyout and picks
-        // files to send straight to that device.
-        let ids: Vec<String> = snapshot.devices.iter().map(|d| d.id.clone()).collect();
-        let nodes: Vec<ui::RadarNode<'_>> = snapshot
-            .devices
+        // Dual-protocol radar; online devices keep the first slots so stale
+        // LocalSend peers cannot push live devices out of view. Offline nodes
+        // stay muted like the main radar and never open the send picker.
+        let mut ordered: Vec<&TrayDevice> = snapshot.devices.iter().collect();
+        ordered.sort_by_key(|device| device.offline);
+        let offline_ids: Vec<String> = ordered
+            .iter()
+            .filter(|device| device.offline)
+            .map(|device| device.id.clone())
+            .collect();
+        let ids: Vec<String> = ordered.iter().map(|d| d.id.clone()).collect();
+        let nodes: Vec<ui::RadarNode<'_>> = ordered
             .iter()
             .enumerate()
             .map(|(index, device)| ui::RadarNode {
@@ -225,16 +236,21 @@ impl Render for TrayPanelView {
                 id: &ids[index],
                 name: &device.name,
                 selected: false,
-                offline: false,
+                offline: device.offline,
             })
             .collect();
         let radar_root = self.root.clone();
+        let offline_ids_for_click = offline_ids.clone();
         let radar = lab::radar(
             &nodes,
             210.,
             &p,
             move |id, _window, app| {
                 let device_id = id.to_string();
+                if offline_ids_for_click.iter().any(|offline| offline == &device_id) {
+                    radar_root.update(app, |root, cx| root.tray_note_offline(cx));
+                    return;
+                }
                 crate::tray::hide_flyout_window();
                 radar_root.update(app, |root, cx| root.tray_send_files_to(device_id, cx));
             },
@@ -259,6 +275,58 @@ impl Render for TrayPanelView {
                     .into_any_element()
             });
 
+        // Devices beyond the radar's four slots remain reachable here so the
+        // tray total always matches the main radar page.
+        let more_devices: Vec<TrayDevice> = ordered.iter().skip(4).map(|d| (*d).clone()).collect();
+        let more_block = (!more_devices.is_empty()).then(|| {
+            let mut rows: Vec<gpui::AnyElement> = vec![lab::section_label("更多设备", &p)];
+            let len = more_devices.len();
+            for (index, device) in more_devices.into_iter().enumerate() {
+                let last = index + 1 == len;
+                let action = if device.offline {
+                    lab::pill("离线", &p)
+                } else {
+                    let more_root = self.root.clone();
+                    let device_id = device.id.clone();
+                    ui::button(
+                        SharedString::from(format!("tray-more-send-{index}")),
+                        "发送",
+                        ui::ButtonVariant::Standard,
+                        &p,
+                        cx.listener(move |_, _, _, cx| {
+                            let device_id = device_id.clone();
+                            crate::tray::hide_flyout_window();
+                            more_root
+                                .update(cx, |root, cx| root.tray_send_files_to(device_id, cx));
+                        }),
+                    )
+                };
+                rows.push(
+                    div()
+                        .w_full()
+                        .debug_selector(move || format!("tray-more-row-{index}"))
+                        .child(lab::row(
+                            last,
+                            &p,
+                            vec![
+                                lab::device_tile(device.icon, 32., device.xiaomi, &p),
+                                lab::text_block(&device.name, &device.protocol, &p),
+                                action,
+                            ],
+                        ))
+                        .into_any_element(),
+                );
+            }
+            div()
+                .debug_selector(|| "tray-more-devices".into())
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .children(rows)
+                .into_any_element()
+        });
+
         // Connected Xiaomi devices with cast action; LocalSend never casts.
         let mut connected_children: Vec<gpui::AnyElement> =
             vec![lab::section_label("已连接的小米设备", &p)];
@@ -268,8 +336,25 @@ impl Render for TrayPanelView {
         let connected_len = snapshot.connected.len();
         for (index, device) in snapshot.connected.iter().cloned().enumerate() {
             let last = index + 1 == connected_len;
-            let mirror_id = device.id.clone();
-            let mirror_root = self.root.clone();
+            let action = if device.castable {
+                let mirror_id = device.id.clone();
+                let mirror_root = self.root.clone();
+                ui::button(
+                    SharedString::from(format!("tray-mirror-{}", device.id)),
+                    "投屏",
+                    ui::ButtonVariant::Accent,
+                    &p,
+                    cx.listener(move |_, _, _, cx| {
+                        let id = mirror_id.clone();
+                        crate::tray::hide_flyout_window();
+                        mirror_root.update(cx, |root, cx| {
+                            root.tray_start_mirror(&id, cx);
+                        });
+                    }),
+                )
+            } else {
+                lab::pill("已连接", &p)
+            };
             connected_children.push(
                 div()
                     .w_full()
@@ -280,18 +365,7 @@ impl Render for TrayPanelView {
                         vec![
                             lab::device_tile(device.icon, 36., true, &p),
                             lab::text_block(&device.name, &device.protocol, &p),
-                            ui::button(
-                                SharedString::from(format!("tray-mirror-{}", device.id)),
-                                "投屏",
-                                ui::ButtonVariant::Accent,
-                                &p,
-                                cx.listener(move |_, _, _, cx| {
-                                    let id = mirror_id.clone();
-                                    mirror_root.update(cx, |root, cx| {
-                                        root.tray_start_mirror(&id, cx);
-                                    });
-                                }),
-                            ),
+                            action,
                         ],
                     ))
                     .into_any_element(),
@@ -363,6 +437,7 @@ impl Render for TrayPanelView {
         // clicking a peer in the radar above; the shelf or main window keeps
         // its own entry points.
         let home_root = self.root.clone();
+        let inbox_root = self.root.clone();
         let settings_root = self.root.clone();
         let footer = div()
             .w_full()
@@ -380,10 +455,23 @@ impl Render for TrayPanelView {
                 p.text,
                 &p,
                 cx.listener(move |_, _, _, cx| {
+                    crate::tray::hide_flyout_window();
                     home_root.update(cx, |root, cx| root.tray_open_page(false, cx));
                 }),
             ))
             .child(div().flex_1())
+            .child(lab::icon_button(
+                SharedString::from("tray-inbox"),
+                "icons/lab-send.svg",
+                18.,
+                32.,
+                p.text,
+                &p,
+                cx.listener(move |_, _, _, cx| {
+                    crate::tray::hide_flyout_window();
+                    inbox_root.update(cx, |root, _| root.open_inbox());
+                }),
+            ))
             .child(lab::icon_button(
                 SharedString::from("tray-settings"),
                 "icons/lab-settings.svg",
@@ -392,6 +480,7 @@ impl Render for TrayPanelView {
                 p.text,
                 &p,
                 cx.listener(move |_, _, _, cx| {
+                    crate::tray::hide_flyout_window();
                     settings_root.update(cx, |root, cx| root.tray_open_page(true, cx));
                 }),
             ));
@@ -521,6 +610,7 @@ impl Render for TrayPanelView {
                             .flex_col()
                             .gap(px(10.))
                             .child(radar_block)
+                            .children(more_block)
                             .child(connected_block)
                             .child(clipboard_block),
                     )

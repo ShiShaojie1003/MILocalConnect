@@ -2700,6 +2700,58 @@ pub mod lab {
         }
     }
 
+    /// Circular progress ring drawn on a canvas. `None` renders a short
+    /// indeterminate arc; the caller overlays its own centre control.
+    pub fn progress_ring(fraction: Option<f32>, p: &Palette) -> AnyElement {
+        use std::f32::consts::{PI, TAU};
+        const STROKE: f32 = 2.6;
+        let track = p.bg_tertiary;
+        let fill = p.accent;
+        let fraction = fraction.unwrap_or(0.28).clamp(0.0, 1.0);
+        gpui::canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                let width = f32::from(bounds.size.width);
+                let height = f32::from(bounds.size.height);
+                let radius = (width.min(height) * 0.5 - STROKE * 0.5).max(1.0);
+                let cx = f32::from(bounds.origin.x) + width * 0.5;
+                let cy = f32::from(bounds.origin.y) + height * 0.5;
+                let point_at = |angle: f32| {
+                    gpui::point(
+                        gpui::px(cx + radius * angle.cos()),
+                        gpui::px(cy + radius * angle.sin()),
+                    )
+                };
+                let build_arc = |start: f32, sweep: f32| -> gpui::Path {
+                    let mut path = gpui::PathBuilder::stroke(gpui::px(STROKE)).with_style(
+                        gpui::PathStyle::Stroke(gpui::StrokeOptions {
+                            line_width: STROKE,
+                            line_cap: gpui::LineCap::Round,
+                            line_join: gpui::LineJoin::Round,
+                            miter_limit: 4.0,
+                        }),
+                    );
+                    let radii = gpui::point(gpui::px(radius), gpui::px(radius));
+                    let zero = gpui::px(0.);
+                    path.move_to(point_at(start));
+                    if sweep >= TAU - 0.001 {
+                        path.arc_to(radii, zero, false, true, point_at(start + PI));
+                        path.arc_to(radii, zero, false, true, point_at(start));
+                    } else if sweep > 0.0 {
+                        path.arc_to(radii, zero, sweep > PI, true, point_at(start + sweep));
+                    }
+                    path.build().expect("progress ring path")
+                };
+                window.paint_path(build_arc(-PI / 2.0, TAU), argb(track));
+                if fraction > 0.0 {
+                    window.paint_path(build_arc(-PI / 2.0, TAU * fraction), argb(fill));
+                }
+            },
+        )
+        .size_full()
+        .into_any_element()
+    }
+
     /// SVG icon from the lab icon set (`icons/lab-*.svg`).
     pub fn svg_icon(path: &'static str, size: f32, colour: u32) -> AnyElement {
         gpui::svg()
@@ -2733,6 +2785,8 @@ pub mod lab {
             "eye" => "icons/lab-eye.svg",
             "menu" => "icons/lab-menu.svg",
             "refresh" => "icons/lab-refresh.svg",
+            "pause" => "icons/lab-pause.svg",
+            "play" => "icons/lab-play.svg",
             "star" => "icons/lab-star.svg",
             "star-filled" => "icons/lab-star-filled.svg",
             _ => "icons/lab-file.svg",

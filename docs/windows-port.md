@@ -35,21 +35,21 @@ Windows 11 的 MILocalConnect 是 `apps/desktop-gpui` 下的纯 Rust 托盘应�
 
 ## 设备身份
 
-Windows 与 macOS 都通过 `mc_proto::platform::lyra_device_type()` 上报 `14`（`TYPE_COMPUTER`）。Windows 的 hardware / model / OS 字段仍为 `Windows`、`Windows PC` 等平台信息，但手机「小米互传」卡片按 `device_type` 在本地选择标题与图标，因此仍会显示「我的 MacBook」及苹果电脑图标；无法通过广播名称自定义。只有通知同步使用的 Mesh 帧是例外，使用 `TYPE_PAD (2)` + `NotificationTrans`。妙享桌面期间接收端 Mesh 暂停，投屏主链路的唯一 `00150323` 负责设备注册，剪贴板通过 cast 通道的 `ProtoClipboard` 双向同步；关闭最后一个媒体窗口后再重建接收端 Mesh。相机仍按分时暂停。详见 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md)。
+Windows 通过 `mc_proto::platform::lyra_device_type()` 上报 `14`（`TYPE_COMPUTER`）。Windows 的 hardware / model / OS 字段仍为 `Windows`、`Windows PC` 等平台信息，但手机「小米互传」卡片按 `device_type` 在本地选择标题与图标，因此仍会显示「我的 MacBook」及苹果电脑图标；无法通过广播名称自定义。只有通知同步使用的 Mesh 帧是例外，使用 `TYPE_PAD (2)` + `NotificationTrans`。妙享桌面期间接收端 Mesh 暂停，投屏主链路的唯一 `00150323` 负责设备注册，剪贴板通过 cast 通道的 `ProtoClipboard` 双向同步；关闭最后一个媒体窗口后再重建接收端 Mesh。相机仍按分时暂停。详见 [小米互传设备卡片：名称、图标与设备类型](mishare-device-identity.md)。
 
 壳启动默认保留已签发的稳定 DID；自动重签只在显式设置 `MCL_AUTO_MIGRATE_IDENTITY` 时执行。需要重新签发证书时，请重新登录或运行 `mcl cert-enroll --force`。
 
-## 与 macOS 的平台差异
+## 平台实现
 
-| 项目 | macOS | Windows |
-| --- | --- | --- |
-| 界面 | Rust + SwiftUI / AppKit 菜单栏应用 | Rust + GPUI / Win32 托盘应用，自绘 Win11 Fluent 控件 |
-| 视频输出 | VideoToolbox 解码并显示 | Media Foundation 解码，主投屏走 D3D11 VideoProcessor 穿透覆盖窗口；异常时回退 CPU |
-| HEVC | 系统 VideoToolbox 支持 | 需系统已安装的 Media Foundation HEVC MFT（OEM HEVC 视频扩展或显卡 MFT） |
-| 音频 | Core Audio | Media Foundation 解码 + Win32 `waveOut` |
-| OBS 相机桥接 | 可直推 OBS Virtual Camera，也可开本地 HTTP MPEG-TS | 只提供本地 HTTP MPEG-TS，供 OBS 媒体源拉流 |
-| 触控板手势 | 支持触控板多指手势与全局三指接管（需辅助功能 / 输入监控权限） | Precision Touchpad 连续滚动、双指捏合与 `Alt+方向键`；无驱动时不能全局接管系统三指手势 |
-| 全局快传 | 顶部悬浮拖拽发送框 | 悬浮岛：拖拽光标经过设置中所选屏幕位置附近的拖放热区（约 72×56 DIP）时自动呼出并暂存，或从托盘右键面板「手动快传」打开；不是全局任意拖拽检测 |
+| 项目 | Windows |
+| --- | --- |
+| 界面 | Rust + GPUI / Win32 托盘应用，自绘 Win11 Fluent 控件 |
+| 视频输出 | Media Foundation 解码，主投屏走 D3D11 VideoProcessor 穿透覆盖窗口；异常时回退 CPU |
+| HEVC | 需系统已安装的 Media Foundation HEVC MFT（OEM HEVC 视频扩展或显卡 MFT） |
+| 音频 | Media Foundation 解码 + Win32 `waveOut` |
+| OBS 相机桥接 | 本地 HTTP MPEG-TS，供 OBS 媒体源拉流 |
+| 触控板手势 | Precision Touchpad 连续滚动、双指捏合与 `Alt+方向键`；无驱动时不能全局接管系统三指手势 |
+| 全局快传 | 悬浮岛：拖拽光标经过设置中所选屏幕位置附近的拖放热区（约 72×56 DIP）时自动呼出并暂存，或从托盘右键面板「手动快传」打开；不是全局任意拖拽检测 |
 
 ## 运行要求与数据位置
 
@@ -65,4 +65,4 @@ Windows 与 macOS 都通过 `mc_proto::platform::lyra_device_type()` 上报 `14`
 
 ## 构建与验证
 
-Release 构建由 GitHub Actions 的 `Release MILocalConnect` 工作流在 `windows-latest` 上完成：校验发布版本与两个 `Cargo.toml` 一致，执行 `apps/desktop-gpui/build.ps1 -Release`、产物校验与打包，并尝试离屏截图冒烟；标签发布不运行完整的 fmt / clippy / 测试套件，也不随普通推送自动触发。推送 `v*` tag 时，Windows x86_64 压缩包和 macOS arm64 / x86_64 压缩包一起发布到 GitHub Release，Release 说明取自根目录 [CHANGELOG.md](../CHANGELOG.md) 的对应版本章节；发布前会统一校验文件的换行并验证全部 SHA-256。手动触发只上传工作流 artifact。完整检查在本地通过 `gate.ps1` / `scripts/check-structure.sh` 执行，命令见 [Windows 壳 README](../apps/desktop-gpui/README.md)。
+Release 构建由 GitHub Actions 的 `Release MILocalConnect` 工作流在 `windows-latest` 上完成：校验发布版本与两个 `Cargo.toml` 一致，执行 `apps/desktop-gpui/build.ps1 -Release`、产物校验与打包，并尝试离屏截图冒烟；标签发布不运行完整的 fmt / clippy / 测试套件，也不随普通推送自动触发。推送 `v*` tag 时，只发布 Windows x86_64 可执行文件与 SHA-256 校验文件到 GitHub Release，Release 说明取自根目录 [CHANGELOG.md](../CHANGELOG.md) 的对应版本章节。手动触发只上传工作流 artifact。完整检查在本地通过 `gate.ps1` / `scripts/check-structure.sh` 执行，命令见 [Windows 壳 README](../apps/desktop-gpui/README.md)。

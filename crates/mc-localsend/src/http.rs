@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use crate::identity::Identity;
@@ -23,6 +23,8 @@ pub const MAX_HEADER_BYTES: usize = 64 * 1024;
 #[derive(Debug, Default)]
 struct CancelInner {
     cancelled: AtomicBool,
+    paused: Mutex<bool>,
+    resume: Condvar,
     streams: Mutex<Vec<TcpStream>>,
 }
 
@@ -64,11 +66,58 @@ impl CancelToken {
     /// Flags the token and shuts down every registered socket to wake I/O.
     pub fn cancel(&self) {
         self.inner.cancelled.store(true, Ordering::SeqCst);
+        if let Ok(mut paused) = self.inner.paused.lock() {
+            *paused = false;
+            self.inner.resume.notify_all();
+        }
         if let Ok(list) = self.inner.streams.lock() {
             for stream in list.iter() {
                 let _ = stream.shutdown(Shutdown::Both);
             }
         }
+    }
+
+    /// Pauses progress between upload chunks without dropping the socket.
+    pub fn pause(&self) {
+        if let Ok(mut paused) = self.inner.paused.lock() {
+            *paused = true;
+        }
+    }
+
+    /// Resumes a paused transfer.
+    pub fn resume(&self) {
+        if let Ok(mut paused) = self.inner.paused.lock() {
+            *paused = false;
+            self.inner.resume.notify_all();
+        }
+    }
+
+    /// Whether the transfer is currently paused.
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        self.inner
+            .paused
+            .lock()
+            .map_or(false, |paused| *paused)
+    }
+
+    /// Blocks while paused. Returns `false` when cancellation was requested.
+    #[must_use]
+    pub fn wait_if_paused(&self) -> bool {
+        if self.is_cancelled() {
+            return false;
+        }
+        let mut paused = match self.inner.paused.lock() {
+            Ok(paused) => paused,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        while *paused && !self.is_cancelled() {
+            paused = match self.inner.resume.wait(paused) {
+                Ok(paused) => paused,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+        }
+        !self.is_cancelled()
     }
 
     /// Registers a socket so [`Self::cancel`] can interrupt blocking reads.
@@ -963,7 +1012,7 @@ pub fn request(req: &ClientRequest) -> Result<HttpResponse, HttpError> {
             let mut sent = 0_u64;
             let mut last_report = 0_u64;
             loop {
-                if is_cancelled(req.cancel) {
+                if req.cancel.is_some_and(|cancel| !cancel.wait_if_paused()) {
                     let _ = tcp_ctl.shutdown(Shutdown::Both);
                     return Err(HttpError::Cancelled);
                 }
@@ -1133,5 +1182,38 @@ mod tests {
     fn status_texts() {
         assert_eq!(status_text(200), "OK");
         assert_eq!(status_text(403), "Forbidden");
+    }
+
+    #[test]
+    fn pause_token_blocks_until_resumed_or_cancelled() {
+        let token = CancelToken::new();
+        token.pause();
+        let waiter = token.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(waiter.wait_if_paused());
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(60)).is_err(),
+            "paused transfer must wait"
+        );
+        token.resume();
+        assert!(rx.recv_timeout(Duration::from_secs(2)).expect("resume wakes"));
+        handle.join().expect("joiner");
+
+        let token = CancelToken::new();
+        token.pause();
+        let waiter = token.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(waiter.wait_if_paused());
+        });
+        token.cancel();
+        assert!(
+            !rx.recv_timeout(Duration::from_secs(2))
+                .expect("cancel wakes paused transfer"),
+            "cancelled transfer must not resume"
+        );
+        handle.join().expect("joiner");
     }
 }

@@ -44,13 +44,24 @@ fn hardware_query_retry_delay(retries: u32) -> Duration {
     }
 }
 
-fn hardware_packet(did: DidShort, action: u64, info: Option<&[u8]>, seq: u32) -> Vec<u8> {
+fn hardware_packet(
+    did: DidShort,
+    device_type: u64,
+    action: u64,
+    info: Option<&[u8]>,
+    seq: u32,
+) -> Vec<u8> {
     let mut request = Encoder::new();
     request.varint(1, 1_000_030_001).varint(2, action);
     if matches!(action, ASSOCIATE | REASSOCIATE) {
         request.varint(3, 1);
     }
-    request.varint(4, 14).text(5, "HardwareService");
+    let effective_type = if device_type == 0 {
+        u64::from(mc_proto::platform::lyra_device_type())
+    } else {
+        device_type
+    };
+    request.varint(4, effective_type).text(5, "HardwareService");
     if let Some(info) = info {
         request.varint(6, 1).bytes(7, info);
     }
@@ -292,6 +303,7 @@ struct Camera {
     primary: MirrorPrimaryBridge,
     channel: ChannelClient,
     tx: u64,
+    local_seq: u64,
     id: u32,
     lens: Option<u32>,
     /// Shared window stop flag. `None` for one-shot capability/probe sessions.
@@ -376,17 +388,13 @@ impl Camera {
             primary,
             channel,
             tx,
+            local_seq: if attach_mesh { 2 } else { 1 },
             id: 0,
             lens: None,
             stop,
         };
         cam.channel.set_nonblocking(true)?;
-        let settle = Instant::now() + Duration::from_millis(100);
-        while Instant::now() < settle {
-            cam.ensure_active()?;
-            cam.pump()?;
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        cam.pump()?;
         Ok(cam)
     }
 
@@ -456,17 +464,24 @@ impl Camera {
             self.ensure_active()?;
         }
         self.id += 1;
-        let request = hardware_packet(did, action, info, self.id);
+        let request = hardware_packet(
+            did,
+            u64::from(self.bundle.device_type),
+            action,
+            info,
+            self.id,
+        );
         self.channel.send_express(&request)?;
         let mut last_sent = Instant::now();
         let mut query_retries = 0_u32;
+        let mut reverse_hw_ready = self.primary.has_ready_hardware_channel();
         let deadline = Instant::now()
             + Duration::from_secs(if action == ASSOCIATE {
                 65
             } else if action == QUERY {
                 15
             } else {
-                6
+                2
             });
         while Instant::now() < deadline {
             if self.is_cancelled() || other.as_deref().is_some_and(Camera::is_cancelled) {
@@ -484,11 +499,22 @@ impl Camera {
                     return Ok(reply);
                 }
             }
-            // The phone may not have finished registering its metadata
-            // channel when the first query arrives (observed on older
-            // HyperOS builds); keep retrying the read-only query instead of
-            // turning a dropped packet into a hard timeout.
-            if action == QUERY && last_sent.elapsed() >= hardware_query_retry_delay(query_retries) {
+            // The phone drops early QUERY packets sent before its reverse
+            // `distributedHardware` channel finishes SocketNegotiation. As soon
+            // as that reverse channel transitions to ready, resend immediately
+            // instead of waiting out the backoff timer.
+            let now_ready = self.primary.has_ready_hardware_channel();
+            if action == QUERY && !reverse_hw_ready && now_ready {
+                reverse_hw_ready = true;
+                self.channel.send_express(&request)?;
+                last_sent = Instant::now();
+                println!(
+                    "-> resend hardware query on reverse channel ready (seq {})",
+                    self.id
+                );
+            } else if action == QUERY
+                && last_sent.elapsed() >= hardware_query_retry_delay(query_retries)
+            {
                 self.channel.send_express(&request)?;
                 last_sent = Instant::now();
                 query_retries = query_retries.saturating_add(1);
@@ -533,8 +559,7 @@ impl Camera {
 
     fn wait_reply(&mut self, method: &str, mut hardware: Option<&mut Self>) -> Result<Value> {
         let limit = match method {
-            "open" => 30,
-            "configure" => 15,
+            "open" | "configure" => 30,
             _ => 5,
         };
         let deadline = Instant::now() + Duration::from_secs(limit);
@@ -613,7 +638,12 @@ impl Camera {
 impl Drop for Camera {
     fn drop(&mut self) {
         let _ = self.close();
-        let _ = self.primary.send_disconnect(self.tx);
+        let _ = self.primary.send_graceful_disconnect(
+            &self.bundle,
+            self.tx,
+            self.local_seq,
+            self.local_seq,
+        );
     }
 }
 
@@ -856,11 +886,22 @@ fn associate_and_open(
     hw_id: &str,
     lens_id: u32,
 ) -> Result<HardwareReply> {
+    let t_assoc = Instant::now();
     let mut association = hw.hardware(identity, ASSOCIATE, Some(info), Some(cam))?;
+    println!(
+        "<- camera ASSOCIATE done after {:.2?} ({association:?})",
+        t_assoc.elapsed()
+    );
     if association != HardwareReply::Completed {
         return Err("手机未确认相机硬件关联".into());
     }
+    let t_open = Instant::now();
     let first = cam.open(hw_id, lens_id, hw);
+    println!(
+        "<- camera rpcCamera.open #1 done after {:.2?} (ok={})",
+        t_open.elapsed(),
+        first.is_ok()
+    );
     if !first
         .as_ref()
         .is_err_and(|error| error.is::<NoAssociation>())
@@ -869,11 +910,21 @@ fn associate_and_open(
         return Ok(association);
     }
     // UPDATEDEFAULT is only for a stale association, never for permission errors.
+    let t_reassoc = Instant::now();
     association = hw.hardware(identity, REASSOCIATE, Some(info), Some(cam))?;
+    println!(
+        "<- camera REASSOCIATE done after {:.2?} ({association:?})",
+        t_reassoc.elapsed()
+    );
     if association != HardwareReply::Completed {
         first?;
     }
+    let t_open2 = Instant::now();
     cam.open(hw_id, lens_id, hw)?;
+    println!(
+        "<- camera rpcCamera.open #2 done after {:.2?}",
+        t_open2.elapsed()
+    );
     Ok(association)
 }
 
@@ -1060,6 +1111,7 @@ where
         true,
         Some(Arc::clone(stop)),
     )?;
+    println!("<- camera hw channel ready after {:.2?}", startup.elapsed());
     let info = hw.camera_info(identity)?;
     println!(
         "<- camera hardware metadata ready after {:.2?}",
@@ -1081,6 +1133,10 @@ where
         Some(Arc::clone(stop)),
     )?;
     let versions = cam.call("querySupportedVersions", &json!([]))?;
+    println!(
+        "<- camera command channel & versions ready after {:.2?}",
+        startup.elapsed()
+    );
     if !versions["supportedVersions"]
         .as_array()
         .is_some_and(|v| v.contains(&json!(1)))
@@ -1316,9 +1372,36 @@ fn find_lens<'a>(specs: &'a [LensSpec], selected: &Lens<'_>) -> Option<&'a LensS
     }
 }
 
+fn await_probe_video_codec(
+    hw: &mut Camera,
+    cam: &mut Camera,
+    endpoint: StreamEndpoint,
+) -> Result<VideoCodec> {
+    let (frame_tx, frame_rx) = mpsc::channel::<VideoCodec>();
+    let mut wfd = ActiveWfd::spawn(endpoint, None, move |au| {
+        let _ = frame_tx.send(au.codec);
+    });
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut got_codec = None;
+    while Instant::now() < deadline {
+        hw.pump()?;
+        cam.pump()?;
+        let _ = cam.drain_notifications();
+        if let Ok(codec) = frame_rx.try_recv() {
+            got_codec = Some(codec);
+            break;
+        }
+        if wfd.is_done() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    wfd.stop_and_join();
+    got_codec.ok_or_else(|| "已连接相机视频流但超时未收到视频帧".into())
+}
+
 /// Query camera versions and capabilities or test a lens through the native
 /// association, configuration, and WFD RTSP video frame flow.
-#[allow(clippy::too_many_lines)]
 pub fn probe(
     identity: DidShort,
     name: &str,
@@ -1386,30 +1469,23 @@ pub fn probe(
         let mut association = HardwareReply::Unconfirmed;
         let mut stream_info: Option<(StreamEndpoint, VideoCodec)> = None;
         let opened = (|| -> Result<()> {
+            let t0 = Instant::now();
             association =
                 associate_and_open(&mut hw, &mut cam, identity, &info, &id, spec.camera_id)?;
+            let t_cfg = Instant::now();
             let endpoint = cam.configure(&spec, peer.ip(), &mut hw)?;
-            let (frame_tx, frame_rx) = mpsc::channel::<VideoCodec>();
-            let mut wfd = ActiveWfd::spawn(endpoint, None, move |au| {
-                let _ = frame_tx.send(au.codec);
-            });
-            let deadline = Instant::now() + Duration::from_secs(6);
-            let mut got_codec = None;
-            while Instant::now() < deadline {
-                hw.pump()?;
-                cam.pump()?;
-                let _ = cam.drain_notifications();
-                if let Ok(codec) = frame_rx.try_recv() {
-                    got_codec = Some(codec);
-                    break;
-                }
-                if wfd.is_done() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            wfd.stop_and_join();
-            let codec = got_codec.ok_or("已连接相机视频流但超时未收到视频帧")?;
+            println!(
+                "<- camera configure done after {:.2?} (total {:.2?})",
+                t_cfg.elapsed(),
+                t0.elapsed()
+            );
+            let t_wfd = Instant::now();
+            let codec = await_probe_video_codec(&mut hw, &mut cam, endpoint)?;
+            println!(
+                "<- camera WFD first frame done after {:.2?} (total {:.2?})",
+                t_wfd.elapsed(),
+                t0.elapsed()
+            );
             stream_info = Some((endpoint, codec));
             Ok(())
         })();
@@ -1619,20 +1695,24 @@ mod tests {
 
     #[test]
     fn only_queries_use_request_envelopes() {
-        for action in [QUERY, ASSOCIATE, REASSOCIATE, RELEASE] {
-            let bytes = hardware_packet(
-                DidShort::from_bytes([1, 2, 3, 4]),
-                action,
-                (action != QUERY).then_some(b"cam"),
-                1,
-            );
-            let packet = pb::decode(&bytes).unwrap();
-            assert_eq!(pb::text(&packet, 2).unwrap(), "01020304");
-            assert_eq!(pb::varint(&packet, 6), (action == QUERY).then_some(1));
-            assert_eq!(pb::varint(&packet, 5), (action == QUERY).then_some(1));
-            let command = pb::decode(pb::bytes(&packet, 8).unwrap()).unwrap();
-            assert_eq!(pb::varint(&command, 2), Some(action));
-            assert_eq!(pb::bytes(&command, 7).is_some(), action != QUERY);
+        for device_type in [4_u64, 14, 21] {
+            for action in [QUERY, ASSOCIATE, REASSOCIATE, RELEASE] {
+                let bytes = hardware_packet(
+                    DidShort::from_bytes([1, 2, 3, 4]),
+                    device_type,
+                    action,
+                    (action != QUERY).then_some(b"cam"),
+                    1,
+                );
+                let packet = pb::decode(&bytes).unwrap();
+                assert_eq!(pb::text(&packet, 2).unwrap(), "01020304");
+                assert_eq!(pb::varint(&packet, 6), (action == QUERY).then_some(1));
+                assert_eq!(pb::varint(&packet, 5), (action == QUERY).then_some(1));
+                let command = pb::decode(pb::bytes(&packet, 8).unwrap()).unwrap();
+                assert_eq!(pb::varint(&command, 2), Some(action));
+                assert_eq!(pb::varint(&command, 4), Some(device_type));
+                assert_eq!(pb::bytes(&command, 7).is_some(), action != QUERY);
+            }
         }
     }
 

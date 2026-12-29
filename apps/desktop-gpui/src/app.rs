@@ -3,8 +3,9 @@
 //! UI pieces come from `crate::ui`; this module holds the state, the
 //! in-process service handle and the login flow wiring.
 
+use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,7 +20,15 @@ use mc_core::clipboard::{
     AccountPrerequisites, AutoConnectConditions, ClipboardRetryEvent, ClipboardRetryState,
     ConnectionAttempt, ConnectionDemand, ServiceLinkState, should_auto_connect,
 };
+use mc_core::file_notification::{
+    FileReceiveNotificationState, NotificationStyle, ReceivedFileItem, TransferDirection,
+    TransferProgress,
+};
 use mc_core::mirror::{AppDisplayScale, AppViewport, initial_app_viewport};
+use mc_core::notification_center::{
+    ApprovalState, NotificationAction, NotificationCategory, NotificationFilter,
+    NotificationHistory, NotificationPreferences, NotificationRecord,
+};
 use mc_localsend::LocalSendEvent;
 
 use crate::input::{TextInput, TextInputEvent};
@@ -50,6 +59,8 @@ const OPEN_SLIDE: f32 = 12.0;
 /// Dismissal is quicker and travels less.
 const CLOSE_ANIMATION: Duration = Duration::from_millis(130);
 const CLOSE_SLIDE: f32 = 8.0;
+/// Sidebar fold/unfold motion duration.
+const SIDEBAR_ANIMATION: Duration = Duration::from_millis(200);
 /// Which tab of the main window is showing.
 ///
 /// Mirrors the macOS app's four sections so the two shells present the same
@@ -251,6 +262,8 @@ enum SettingsSection {
     General,
     /// Xiaomi service, LocalSend and device name.
     Protocol,
+    /// Notification presentation, sound, approvals and device identity.
+    Privacy,
     /// Xiaomi account and trusted devices.
     Account,
     /// Network diagnostics, logs and decoder checks.
@@ -263,9 +276,10 @@ enum SettingsSection {
 
 impl SettingsSection {
     /// All sub-pages in navigation order.
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::General,
         Self::Protocol,
+        Self::Privacy,
         Self::Account,
         Self::Diagnostics,
         Self::Receive,
@@ -277,6 +291,7 @@ impl SettingsSection {
         match self {
             Self::General => "常规",
             Self::Protocol => "协议",
+            Self::Privacy => "通知与隐私",
             Self::Account => "账号",
             Self::Diagnostics => "诊断",
             Self::Receive => "接收与悬浮岛",
@@ -289,6 +304,7 @@ impl SettingsSection {
         match self {
             Self::General => "general",
             Self::Protocol => "protocol",
+            Self::Privacy => "privacy",
             Self::Account => "account",
             Self::Diagnostics => "diagnostics",
             Self::Receive => "receive",
@@ -383,6 +399,47 @@ impl Banner {
     }
 }
 
+/// One running sidebar fold/unfold transition.
+#[derive(Debug, Clone, Copy)]
+struct SidebarTransition {
+    from: f32,
+    to: f32,
+    epoch: u64,
+}
+
+/// The currently visible floating Fluent notification.
+#[derive(Debug, Clone)]
+struct ActiveNotificationToast {
+    /// Notification content shown in the popup window.
+    record: NotificationRecord,
+    /// Remaining auto-dismiss time while hovered or before the first frame.
+    remaining: Duration,
+    /// Absolute deadline; `None` while the pointer pauses the countdown.
+    expires_at: Option<Instant>,
+}
+
+impl ActiveNotificationToast {
+    fn new(record: NotificationRecord, duration: Duration) -> Self {
+        Self {
+            record,
+            remaining: duration,
+            expires_at: Some(Instant::now() + duration),
+        }
+    }
+
+    fn pause(&mut self, now: Instant) {
+        if let Some(deadline) = self.expires_at.take() {
+            self.remaining = deadline.saturating_duration_since(now);
+        }
+    }
+
+    fn resume(&mut self, now: Instant) {
+        if self.expires_at.is_none() {
+            self.expires_at = Some(now + self.remaining);
+        }
+    }
+}
+
 /// A scrollbar thumb being dragged.
 #[derive(Debug, Clone, Copy)]
 struct ScrollDrag {
@@ -452,14 +509,86 @@ impl NotificationSync {
     }
 }
 
+/// An incoming file offer waiting for the user's decision.
+#[derive(Debug, Clone)]
+struct PendingApproval {
+    offer_id: u64,
+    peer_did: String,
+    sender_name: String,
+    file_count: usize,
+    total_bytes: u64,
+    summary: String,
+}
+
+/// Local wall-clock `HH:MM` label used by the in-app notification history.
+fn now_clock_label() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        // SAFETY: `GetLocalTime` fills and returns a SYSTEMTIME value.
+        let time = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        return format!("{:02}:{:02}", time.wHour, time.wMinute);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        "刚刚".to_owned()
+    }
+}
+
+/// Unique key for event notifications that can occur repeatedly.
+fn notification_uid(prefix: &str) -> String {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    format!("{prefix}-{nonce}")
+}
+
+/// Plays the configured notification sound asynchronously on Windows.
+#[cfg(target_os = "windows")]
+fn play_notification_sound(prefs: &NotificationPreferences) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Media::Audio::{
+        SND_ALIAS, SND_ASYNC, SND_FILENAME, SND_NODEFAULT, PlaySoundW,
+    };
+
+    let (text, flags) = match &prefs.sound {
+        mc_core::notification_center::NotificationSound::CustomFile(path)
+            if !path.trim().is_empty() =>
+        {
+            (
+                path.trim().to_owned(),
+                SND_FILENAME | SND_ASYNC | SND_NODEFAULT,
+            )
+        }
+        mc_core::notification_center::NotificationSound::System(preset) => (
+            preset.windows_sound_alias().to_owned(),
+            SND_ALIAS | SND_ASYNC | SND_NODEFAULT,
+        ),
+        _ => return,
+    };
+    let wide: Vec<u16> = std::ffi::OsStr::new(&text)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide` is a NUL-terminated UTF-16 string that outlives this call;
+    // PlaySoundW copies/plays asynchronously and does not retain the pointer.
+    unsafe {
+        let _ = PlaySoundW(windows::core::PCWSTR(wide.as_ptr()), None, flags);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn play_notification_sound(_prefs: &NotificationPreferences) {}
+
 /// A direct standalone-app launch waiting for its private primary mirror
 /// session to stream and for the phone keyguard to clear.
 struct PendingAppWindow {
+    launch_id: u64,
     peer: Peer,
     package: String,
     app_label: String,
     primary: crate::mirror::MirrorSession,
     opener: crate::mirror::SubscreenOpener,
+    send: Arc<dyn Fn(mc_daemon::native_mirror::MirrorInputCommand) + Send + Sync>,
     host: Arc<Mutex<crate::mirror::AppHostStatus>>,
     viewport: AppViewport,
     scale: AppDisplayScale,
@@ -468,6 +597,10 @@ struct PendingAppWindow {
     hevc_available: bool,
     started_at: Instant,
     last_status_notice: Option<String>,
+    cancelled: Arc<AtomicBool>,
+    prompt_state: Arc<Mutex<crate::mirror::launch_prompt::LaunchPromptState>>,
+    prompt_window: Option<gpui::WindowHandle<crate::mirror::launch_prompt::AppLaunchPromptView>>,
+    prompt_opening: bool,
 }
 
 impl PendingAppWindow {
@@ -545,6 +678,10 @@ static FILES_DONE: AtomicBool = AtomicBool::new(false);
 static UPDATE_RESULT: Mutex<Option<Result<crate::update::ReleaseInfo, String>>> = Mutex::new(None);
 /// Whether a fresh update-check result is waiting for the main loop.
 static UPDATE_DONE: AtomicBool = AtomicBool::new(false);
+/// Result of the background notification-sound picker, consumed by the poll loop.
+static SOUND_PICK_RESULT: Mutex<Option<Option<String>>> = Mutex::new(None);
+/// Whether a fresh sound-picker result is waiting for the main loop.
+static SOUND_PICK_DONE: AtomicBool = AtomicBool::new(false);
 
 /// State of the GitHub release update check shown in the About card.
 #[derive(Debug, Clone)]
@@ -653,6 +790,10 @@ pub struct RootView {
     clipboard_detail: Option<ClipboardLog>,
     /// Last pointer x during a sidebar resize gesture.
     nav_drag_x: Option<f32>,
+    /// Active fold/unfold width transition, if any.
+    sidebar_transition: Option<SidebarTransition>,
+    /// Monotonic animation generation for sidebar transitions.
+    sidebar_transition_epoch: u64,
     /// Peers seen since the receiver started.
     peers: Vec<Peer>,
     /// Peers with a live primary link reported by `PeerConnected` events.
@@ -755,6 +896,24 @@ pub struct RootView {
     banner: Option<Banner>,
     /// Notification subscription state reported by the receiver.
     notification_sync: NotificationSync,
+    /// Local Fluent notification history (newest first, bounded by mc-core).
+    notification_history: NotificationHistory,
+    /// Selected filter chip in the Notifications tab.
+    notification_filter: NotificationFilter,
+    /// Live incoming/outgoing transfer progress cards.
+    active_transfers: Vec<TransferProgress>,
+    /// Incoming file offers awaiting an explicit Accept / Reject.
+    pending_approvals: Vec<PendingApproval>,
+    /// Active floating Fluent notification (Custom presentation style).
+    notification_toast: Option<ActiveNotificationToast>,
+    /// Floating notifications waiting for the current one to finish.
+    notification_toast_queue: VecDeque<NotificationRecord>,
+    /// Whether the native notification window is currently shown.
+    notification_toast_visible: bool,
+    /// Hovering the toast pauses its countdown.
+    notification_toast_hovered: bool,
+    /// Coalesces bursts of received Xiaomi files into one notification.
+    receive_notification_batch: FileReceiveNotificationState,
     /// One scroll handle per page, kept so the overlay scrollbar can read the
     /// offset and total range back and drive them on drag or track press.
     scroll_handles: std::cell::RefCell<std::collections::HashMap<&'static str, gpui::ScrollHandle>>,
@@ -846,6 +1005,16 @@ pub struct RootView {
     /// Whether the shelf is currently presenting an incoming LocalSend
     /// request / receive progress. Driven by `tick_shelf` from session state.
     shelf_receive_shown: bool,
+    /// Received Xiaomi files represented by the shelf's current completion
+    /// card. Multiple files in one burst share one card.
+    shelf_xiaomi_receipts: Vec<(std::path::PathBuf, String, u64)>,
+    /// Set when a Xiaomi file arrives while the shelf is hidden; the next
+    /// shelf tick shows the completion card without waiting for a drag.
+    shelf_xiaomi_receive_pending: bool,
+    /// Whether the pointer is currently over the shelf window.
+    shelf_hovered: bool,
+    /// Remaining auto-hide delay captured when the pointer entered the shelf.
+    shelf_hover_paused_remaining: Option<Duration>,
     /// When to auto-hide the shelf (after drag release or a started send).
     shelf_hide_at: Option<Instant>,
     /// Outbound send request id submitted by the shelf, if still in flight.
@@ -870,6 +1039,8 @@ pub struct RootView {
     shelf_local_task: Option<String>,
     /// Real progress bytes `(sent, total)` reported for the shelf's LocalSend task.
     shelf_progress: Option<(u64, u64)>,
+    /// Whether the shelf's active transfer is paused.
+    shelf_paused: bool,
     /// Transient shelf hint (for example "正在通过小米互传发送…").
     shelf_message: Option<String>,
     /// Last window size applied to the shelf view, in DIPs.
@@ -891,19 +1062,48 @@ impl RootView {
             .any(|connected| connected.eq_ignore_ascii_case(did))
     }
 
+    /// Connected Xiaomi peers, shared by the overview card and the tray flyout.
+    fn connected_xiaomi_peers(&self) -> Vec<Peer> {
+        self.peers
+            .iter()
+            .filter(|peer| self.peer_is_connected(&peer.did))
+            .cloned()
+            .collect()
+    }
+
     /// Snapshot of both discovery protocols, connected Xiaomi devices and the
     /// latest three clipboard rows.
+    ///
+    /// Built from the same [`RadarPeer`] list and connection predicate as the
+    /// main radar/overview so the tray never diverges on offline state.
     pub(crate) fn tray_snapshot(&self) -> crate::tray_panel::TraySnapshot {
-        let mut devices: Vec<_> = self
-            .peers
-            .iter()
-            .map(|peer| crate::tray_panel::TrayDevice {
-                id: format!("mi:{}", peer.did),
-                name: peer.name.clone(),
-                protocol: "小米互传".to_owned(),
-                xiaomi: true,
-                connected: self.peer_is_connected(&peer.did),
-                icon: ui::DeviceIcon::xiaomi(peer.device_type),
+        let devices: Vec<crate::tray_panel::TrayDevice> = self
+            .all_radar_peers()
+            .into_iter()
+            .map(|peer| match peer {
+                RadarPeer::Xiaomi(peer) => {
+                    let connected = self.peer_is_connected(&peer.did);
+                    crate::tray_panel::TrayDevice {
+                        id: format!("mi:{}", peer.did),
+                        name: peer.name.clone(),
+                        protocol: "小米互传".to_owned(),
+                        xiaomi: true,
+                        connected,
+                        castable: connected && !peer.is_computer(),
+                        offline: false,
+                        icon: ui::DeviceIcon::xiaomi(peer.device_type),
+                    }
+                }
+                RadarPeer::LocalSend(peer) => crate::tray_panel::TrayDevice {
+                    id: peer.id(),
+                    name: peer.name().to_owned(),
+                    protocol: peer.protocol_label().to_owned(),
+                    xiaomi: false,
+                    connected: false,
+                    castable: false,
+                    offline: peer.offline(),
+                    icon: ui::DeviceIcon::localsend(&peer.device.info.device_type),
+                },
             })
             .collect();
         let connected: Vec<_> = devices
@@ -911,19 +1111,6 @@ impl RootView {
             .filter(|device| device.xiaomi && device.connected)
             .cloned()
             .collect();
-        devices.extend(
-            self.localsend
-                .peers
-                .iter()
-                .map(|peer| crate::tray_panel::TrayDevice {
-                    id: peer.id(),
-                    name: peer.name().to_owned(),
-                    protocol: peer.protocol_label().to_owned(),
-                    xiaomi: false,
-                    connected: false,
-                    icon: ui::DeviceIcon::localsend(&peer.device.info.device_type),
-                }),
-        );
         let clipboard = self
             .clipboard_logs
             .iter()
@@ -1008,9 +1195,10 @@ impl RootView {
                 .localsend
                 .peers
                 .iter()
-                .any(|peer| peer.id() == device_id);
+                .any(|peer| peer.id() == device_id && !peer.offline());
         if !is_known {
             self.push_log(LogEntry::warn("目标设备已离线，无法发送文件"));
+            self.refresh_feedback = Some("目标设备已离线，请刷新设备后重试".to_owned());
             self.banner = Some(Banner::error("目标设备已离线，请刷新后重试"));
             cx.notify();
             return;
@@ -1029,6 +1217,13 @@ impl RootView {
         if !self.pick_files() {
             self.pending_tray_target = None;
         }
+    }
+
+    /// Shows an inline tray message when the user clicks an offline device.
+    pub(crate) fn tray_note_offline(&mut self, cx: &mut Context<Self>) {
+        self.push_log(LogEntry::warn("目标设备已离线，无法发送文件"));
+        self.refresh_feedback = Some("目标设备已离线，请刷新设备后重试".to_owned());
+        cx.notify();
     }
 
     /// Broadcasts discovery on every running protocol (Xiaomi and LocalSend).
@@ -1399,6 +1594,8 @@ impl RootView {
             clipboard_logs: Vec::new(),
             clipboard_detail: None,
             nav_drag_x: None,
+            sidebar_transition: None,
+            sidebar_transition_epoch: 0,
             peers: Vec::new(),
             connected_peers: Vec::new(),
             localsend: crate::localsend::Runtime::default(),
@@ -1433,6 +1630,15 @@ impl RootView {
             log_open: false,
             banner: None,
             notification_sync: NotificationSync::default(),
+            notification_history: NotificationHistory::default(),
+            notification_filter: NotificationFilter::All,
+            active_transfers: Vec::new(),
+            pending_approvals: Vec::new(),
+            notification_toast: None,
+            notification_toast_queue: VecDeque::new(),
+            notification_toast_visible: false,
+            notification_toast_hovered: false,
+            receive_notification_batch: FileReceiveNotificationState::default(),
             revealed: false,
             panel_was_active: false,
             auto_close_at: None,
@@ -1478,6 +1684,10 @@ impl RootView {
             shelf_placement_editing: false,
             shelf_manual_open: false,
             shelf_receive_shown: false,
+            shelf_xiaomi_receipts: Vec::new(),
+            shelf_xiaomi_receive_pending: false,
+            shelf_hovered: false,
+            shelf_hover_paused_remaining: None,
             shelf_hide_at: None,
             shelf_task: None,
             shelf_outcome: None,
@@ -1489,6 +1699,7 @@ impl RootView {
             shelf_local_last: None,
             shelf_local_task: None,
             shelf_progress: None,
+            shelf_paused: false,
             shelf_message: None,
             shelf_applied_size: crate::drop_shelf::shelf_window_size(false, 0),
             shelf_reposition_pending: false,
@@ -1557,6 +1768,73 @@ impl RootView {
     /// Final outcome of the shelf's send, if any.
     pub(crate) fn shelf_outcome(&self) -> Option<crate::drop_shelf::ShelfOutcome> {
         self.shelf_outcome.clone()
+    }
+
+    /// Whether the shelf's active transfer is paused.
+    pub(crate) fn shelf_paused(&self) -> bool {
+        self.shelf_paused
+    }
+
+    /// Tracks pointer presence over the shelf; completion cards stay visible
+    /// while hovered and restart their five-second hide countdown on leave.
+    pub(crate) fn set_shelf_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        if self.shelf_hovered == hovered {
+            return;
+        }
+        self.shelf_hovered = hovered;
+        if hovered {
+            if let Some(deadline) = self.shelf_hide_at.take() {
+                self.shelf_hover_paused_remaining =
+                    Some(deadline.saturating_duration_since(Instant::now()));
+            }
+        } else if let Some(remaining) = self.shelf_hover_paused_remaining.take() {
+            let delay = if matches!(
+                self.shelf_outcome,
+                Some(crate::drop_shelf::ShelfOutcome::Done { .. })
+            ) {
+                Duration::from_secs(5)
+            } else {
+                remaining
+            };
+            self.shelf_hide_at = Some(Instant::now() + delay);
+        }
+        cx.notify();
+    }
+
+    fn schedule_shelf_completion_hide(&mut self) {
+        let delay = Duration::from_secs(5);
+        if self.shelf_hovered {
+            self.shelf_hide_at = None;
+            self.shelf_hover_paused_remaining = Some(delay);
+        } else {
+            self.shelf_hover_paused_remaining = None;
+            self.shelf_hide_at = Some(Instant::now() + delay);
+        }
+    }
+
+    /// Pauses or resumes the shelf's active Xiaomi send, LocalSend send or
+    /// LocalSend receive.
+    pub(crate) fn shelf_toggle_pause(&mut self, cx: &mut Context<Self>) {
+        let next = !self.shelf_paused;
+        let mut toggled = false;
+        if let Some(task_id) = self.shelf_local_task.clone() {
+            if self.localsend.set_paused(&task_id, next) {
+                toggled = true;
+            }
+        } else if self.shelf_task.is_some() {
+            self.service.set_send_paused(next);
+            toggled = true;
+        } else if self
+            .shelf_receive_session()
+            .is_some_and(|session| session.state == "active")
+        {
+            self.localsend.set_receive_paused(next);
+            toggled = true;
+        }
+        if toggled {
+            self.shelf_paused = next;
+            cx.notify();
+        }
     }
 
     /// Whether the shelf's send is still in flight.
@@ -1637,14 +1915,11 @@ impl RootView {
         Some((session.received_bytes, session.total_size))
     }
 
-    /// Whether the shelf is presenting a receive.
-    pub(crate) fn shelf_receiving(&self) -> bool {
-        self.shelf_receive_session().is_some()
-    }
-
     /// Accepts the pending request shown on the shelf.
     pub(crate) fn shelf_accept_receive(&mut self, session_id: &str, cx: &mut Context<Self>) {
         if self.localsend.accept(session_id) {
+            self.shelf_paused = false;
+            self.localsend.set_receive_paused(false);
             self.push_log(LogEntry::info("已接受 LocalSend 接收请求"));
             self.banner = Some(Banner::transient("正在接收文件", "已接受传输请求，正在保存"));
         }
@@ -1658,6 +1933,8 @@ impl RootView {
             self.shelf_receive_shown = false;
             self.shelf_manual_open = false;
             self.shelf_outcome = None;
+            self.shelf_paused = false;
+            self.localsend.set_receive_paused(false);
             self.shelf_hide_at = Some(Instant::now() + Duration::from_millis(260));
         }
         cx.notify();
@@ -1667,14 +1944,27 @@ impl RootView {
     fn finish_localsend_receive_island(&mut self, session: &mc_localsend::server::SessionSnapshot) {
         self.shelf_receive_shown = false;
         self.shelf_manual_open = false;
+        self.shelf_paused = false;
+        self.localsend.set_receive_paused(false);
         if self.settings.localsend_auto_finish {
             self.shelf_outcome = None;
             self.shelf_hide_at = Some(Instant::now());
         } else if self.shelf_visible {
+            let open_file = if session.files.len() == 1 {
+                session
+                    .files
+                    .first()
+                    .and_then(|file| file.saved_path.as_ref())
+                    .map(std::path::PathBuf::from)
+            } else {
+                None
+            };
             self.shelf_outcome = Some(crate::drop_shelf::ShelfOutcome::Done {
                 summary: format!("已接收 {} 个文件", session.files.len()),
+                open_file,
+                sent: false,
             });
-            self.shelf_hide_at = Some(Instant::now() + Duration::from_millis(3200));
+            self.schedule_shelf_completion_hide();
         }
     }
 
@@ -1701,18 +1991,75 @@ impl RootView {
             .collect()
     }
 
+    /// Surfaces a Xiaomi file receipt on the island. Consecutive arrivals in
+    /// the same burst update one card; multiples keep the folder action.
+    fn queue_xiaomi_receive_shelf(&mut self, path: &std::path::Path, name: String, bytes: u64) {
+        if self.shelf_sending() || self.shelf_placement_editing || self.shelf_receive_shown {
+            return;
+        }
+        let continuing = (self.shelf_visible || self.shelf_xiaomi_receive_pending)
+            && matches!(
+                self.shelf_outcome,
+                Some(crate::drop_shelf::ShelfOutcome::Done { sent: false, .. })
+            )
+            && !self.shelf_xiaomi_receipts.is_empty();
+        if !continuing {
+            self.shelf_clear_state();
+            self.shelf_xiaomi_receive_pending = true;
+        }
+        let path = path.to_path_buf();
+        self.shelf_xiaomi_receipts
+            .push((path.clone(), name, bytes));
+        let (summary, open_file) = if self.shelf_xiaomi_receipts.len() == 1 {
+            let (_, name, bytes) = &self.shelf_xiaomi_receipts[0];
+            (
+                format!("已接收 {name}（{}）", format_bytes(*bytes)),
+                Some(path),
+            )
+        } else {
+            let total: u64 = self
+                .shelf_xiaomi_receipts
+                .iter()
+                .map(|(_, _, bytes)| *bytes)
+                .sum();
+            (
+                format!(
+                    "已接收 {} 个文件（{}）",
+                    self.shelf_xiaomi_receipts.len(),
+                    format_bytes(total)
+                ),
+                None,
+            )
+        };
+        self.shelf_expanded = false;
+        self.shelf_message = None;
+        self.shelf_outcome = Some(crate::drop_shelf::ShelfOutcome::Done {
+            summary,
+            open_file,
+            sent: false,
+        });
+        self.schedule_shelf_completion_hide();
+    }
+
     /// Clears temporary shelf staging and send state without touching the window.
     fn shelf_clear_state(&mut self) {
         crate::shelf_drag_out::reset();
         self.shelf_files.clear();
         self.shelf_expanded = false;
         self.shelf_manual_open = false;
+        self.shelf_xiaomi_receipts.clear();
+        self.shelf_xiaomi_receive_pending = false;
+        self.shelf_hovered = false;
+        self.shelf_hover_paused_remaining = None;
         self.shelf_drag_over = false;
         self.shelf_drag_lost_at = None;
         self.shelf_last_target = None;
         self.shelf_local_last = None;
         self.shelf_local_task = None;
         self.shelf_progress = None;
+        self.shelf_paused = false;
+        self.service.set_send_paused(false);
+        self.localsend.set_receive_paused(false);
         self.shelf_message = None;
         self.shelf_task = None;
         self.shelf_outcome = None;
@@ -1799,28 +2146,6 @@ impl RootView {
         cx.notify();
     }
 
-    /// Adjusts the persisted bottom lift for the quick-send shelf and
-    /// repositions it immediately when it is on screen.
-    pub(crate) fn step_shelf_offset(&mut self, delta: i16, cx: &mut Context<Self>) {
-        let next = i32::from(self.settings.effective_drop_shelf_offset()) + i32::from(delta);
-        let clamped = next.clamp(
-            i32::from(crate::settings::MIN_DROP_SHELF_OFFSET),
-            i32::from(crate::settings::MAX_DROP_SHELF_OFFSET),
-        );
-        self.settings.drop_shelf_offset = u16::try_from(clamped).unwrap_or(0);
-        self.settings.save();
-        crate::tray::configure_hotzone(self.settings.drop_shelf_placement());
-        if crate::tray::is_shelf_window_visible() {
-            let rows = self.shelf_peers().len() + self.shelf_local_peers().len();
-            crate::tray::position_shelf_window(
-                self.settings.drop_shelf_placement(),
-                self.shelf_expanded,
-                rows,
-            );
-        }
-        cx.notify();
-    }
-
     /// Starts a send only after the explicitly chosen identity is revalidated.
     pub(crate) fn shelf_send_files(
         &mut self,
@@ -1856,6 +2181,8 @@ impl RootView {
         self.shelf_last_target = Some(target.clone());
         self.shelf_local_last = None;
         self.shelf_progress = None;
+        self.shelf_paused = false;
+        self.service.set_send_paused(false);
         self.shelf_expanded = false;
         self.shelf_outcome = None;
         self.shelf_hide_at = None;
@@ -1926,6 +2253,7 @@ impl RootView {
         self.shelf_task = None;
         self.shelf_outcome = None;
         self.shelf_progress = None;
+        self.shelf_paused = false;
         self.shelf_expanded = false;
         self.shelf_hide_at = None;
         self.shelf_message = None;
@@ -1964,12 +2292,16 @@ impl RootView {
         }
         self.shelf_local_task = None;
         self.shelf_progress = None;
+        self.shelf_paused = false;
+        self.localsend.set_receive_paused(false);
         match phase {
             "completed" => {
                 self.shelf_outcome = Some(crate::drop_shelf::ShelfOutcome::Done {
                     summary: format!("已发送到 {target_name}"),
+                    open_file: None,
+                    sent: true,
                 });
-                self.shelf_hide_at = Some(Instant::now() + Duration::from_millis(2800));
+                self.schedule_shelf_completion_hide();
             }
             "cancelled" => {
                 self.shelf_clear_state();
@@ -2061,14 +2393,21 @@ impl RootView {
         cx.notify();
     }
 
-    /// Opens the receive directory for a completed shelf send.
+    /// Opens the single received file with its default app, or the receive
+    /// directory for sends and multi-file receives.
     pub(crate) fn shelf_open_destination(&mut self) {
+        if let Some(crate::drop_shelf::ShelfOutcome::Done {
+            open_file: Some(path),
+            ..
+        }) = &self.shelf_outcome
+            && path.exists()
+        {
+            let target = path.to_string_lossy().into_owned();
+            self.push_log(LogEntry::info(format!("打开接收文件：{target}")));
+            Self::open_external(&target);
+            return;
+        }
         self.open_inbox();
-    }
-
-    /// Closes the shelf from its × button and clears temporary state.
-    pub(crate) fn shelf_close(&mut self, cx: &mut Context<Self>) {
-        self.dismiss_shelf(cx);
     }
 
     /// Stages dropped paths without touching widget notifications.
@@ -2190,6 +2529,8 @@ impl RootView {
         if !receiving && self.shelf_receive_shown {
             self.shelf_receive_shown = false;
             self.shelf_manual_open = false;
+            self.shelf_paused = false;
+            self.localsend.set_receive_paused(false);
             self.shelf_hide_at = Some(Instant::now() + Duration::from_millis(200));
             changed = true;
         }
@@ -2222,6 +2563,16 @@ impl RootView {
                 self.discovering = true;
             }
             changed = true;
+        }
+        if self.shelf_xiaomi_receive_pending {
+            self.shelf_xiaomi_receive_pending = false;
+            if !self.shelf_sending()
+                && !self.shelf_placement_editing
+                && !self.shelf_receive_shown
+            {
+                self.show_shelf_at_anchor(cx);
+                changed = true;
+            }
         }
         // Hot-zone wake: a file drag over the configured anchor's hot corner
         // shows the capsule in its dragging state.
@@ -2281,10 +2632,11 @@ impl RootView {
         } else {
             self.shelf_drag_lost_at = None;
         }
-        // Completion auto-hide.
-        if self
-            .shelf_hide_at
-            .is_some_and(|deadline| Instant::now() >= deadline)
+        // Completion auto-hide, paused while the pointer rests on the shelf.
+        if !self.shelf_hovered
+            && self
+                .shelf_hide_at
+                .is_some_and(|deadline| Instant::now() >= deadline)
         {
             self.shelf_clear_state();
             crate::tray::hide_shelf_window();
@@ -2847,6 +3199,416 @@ impl RootView {
         cx.notify();
     }
 
+    /// Applies a notification preference change, mirrors the legacy style field
+    /// and persists it immediately.
+    fn update_notification_preferences(
+        &mut self,
+        update: impl FnOnce(&mut NotificationPreferences),
+    ) {
+        update(&mut self.settings.notification_prefs);
+        self.settings.notification_prefs.duration_secs =
+            self.settings.notification_prefs.effective_duration_secs();
+        self.settings.notification_style = self.settings.notification_prefs.style;
+        self.settings.save();
+    }
+
+    /// Adds an entry to the local Fluent notification center and, depending on
+    /// the saved preferences, presents it as a floating Fluent toast or a
+    /// Windows toast.
+    fn record_local_notification(&mut self, record: NotificationRecord) {
+        self.record_local_notification_with_sound(record, true);
+    }
+
+    /// Shared presentation funnel for every notification record.
+    fn record_local_notification_with_sound(
+        &mut self,
+        record: NotificationRecord,
+        allow_sound: bool,
+    ) {
+        let category = record.category;
+        let prefs = self.settings.notification_prefs.clone();
+        let show_popup = prefs.should_show_popup(category);
+        self.notification_history.record(record.clone());
+        if !show_popup {
+            return;
+        }
+        if allow_sound && prefs.should_play_sound(category) {
+            play_notification_sound(&prefs);
+        }
+        match prefs.style {
+            NotificationStyle::Custom => {
+                self.enqueue_notification_toast(record, prefs.effective_duration_secs());
+            }
+            NotificationStyle::System => {
+                if let Some(NotificationAction::OpenPhoneApp {
+                    peer_did,
+                    peer_addr,
+                    package_name,
+                    app_name,
+                }) = &record.action
+                {
+                    crate::tray::notify_phone_app(
+                        &record.title,
+                        &record.body,
+                        Some(crate::tray::ToastActivation {
+                            peer_did: peer_did.clone(),
+                            peer_addr: peer_addr.clone(),
+                            package_name: package_name.clone(),
+                            app_name: app_name.clone(),
+                        }),
+                    );
+                } else {
+                    crate::tray::notify(&record.title, &record.body);
+                }
+            }
+            NotificationStyle::Off => {}
+        }
+    }
+
+    /// Queues or updates the floating Fluent notification outside the main window.
+    fn enqueue_notification_toast(&mut self, record: NotificationRecord, duration_secs: u16) {
+        let duration = Duration::from_secs(u64::from(duration_secs));
+        if let Some(active) = self.notification_toast.as_mut()
+            && active.record.id == record.id
+        {
+            active.record = record;
+            active.remaining = duration;
+            if !self.notification_toast_hovered {
+                active.expires_at = Some(Instant::now() + duration);
+            }
+            return;
+        }
+        if let Some(queued) = self
+            .notification_toast_queue
+            .iter_mut()
+            .find(|queued| queued.id == record.id)
+        {
+            *queued = record;
+            return;
+        }
+        if self.notification_toast.is_none() {
+            self.notification_toast = Some(ActiveNotificationToast::new(record, duration));
+        } else {
+            if self.notification_toast_queue.len() >= 16 {
+                self.notification_toast_queue.pop_front();
+            }
+            self.notification_toast_queue.push_back(record);
+        }
+    }
+
+    /// Shows the next queued notification, if the active slot is empty.
+    fn show_next_notification_toast(&mut self) -> bool {
+        if self.notification_toast.is_some() {
+            return false;
+        }
+        let Some(record) = self.notification_toast_queue.pop_front() else {
+            return false;
+        };
+        let duration = Duration::from_secs(u64::from(
+            self.settings
+                .notification_prefs
+                .effective_duration_secs(),
+        ));
+        self.notification_toast = Some(ActiveNotificationToast::new(record, duration));
+        self.notification_toast_hovered = false;
+        true
+    }
+
+    /// Advances past the active notification and reveals the next queued one.
+    fn advance_notification_toast(&mut self) {
+        self.notification_toast = None;
+        self.notification_toast_hovered = false;
+        self.show_next_notification_toast();
+    }
+
+    /// Keeps the native notification window in step with the active toast.
+    fn sync_notification_toast_window(&mut self) -> bool {
+        let visible = self.notification_toast.is_some();
+        if visible {
+            if self.notification_toast_visible {
+                return false;
+            }
+            if crate::tray::show_notification_window() {
+                self.notification_toast_visible = true;
+                return true;
+            }
+            false
+        } else {
+            if !self.notification_toast_visible {
+                return false;
+            }
+            crate::tray::hide_notification_window();
+            self.notification_toast_visible = false;
+            true
+        }
+    }
+
+    /// Per-tick timer, queue and native window reconciliation for the toast.
+    fn tick_notification_toast(&mut self) -> bool {
+        let mut changed = false;
+        crate::tray::prewarm_notification_window();
+        crate::tray::tick_notification_reveal();
+        let now = Instant::now();
+        if self
+            .notification_toast
+            .as_ref()
+            .and_then(|toast| toast.expires_at)
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.advance_notification_toast();
+            changed = true;
+        }
+        if self.show_next_notification_toast() {
+            changed = true;
+        }
+        if self.sync_notification_toast_window() {
+            changed = true;
+        }
+        changed
+    }
+
+    /// Coalesces a received Xiaomi file into the pending receive notification batch.
+    fn queue_received_file_notification(&mut self, path: String, filename: String, bytes: u64) {
+        self.receive_notification_batch.push(
+            ReceivedFileItem {
+                path,
+                filename,
+                bytes,
+            },
+            self.now_secs(),
+        );
+    }
+
+    /// Flushes a due Xiaomi file-receive notification batch.
+    fn flush_receive_notifications(&mut self) -> bool {
+        let now = self.now_secs();
+        let mut changed = false;
+        while let Some(batch) = self.receive_notification_batch.poll(now) {
+            let record = NotificationRecord {
+                id: batch.notification_id,
+                category: NotificationCategory::FileReceive,
+                title: batch.title,
+                subtitle: None,
+                body: format!("{}，已保存到接收目录", batch.body),
+                time_label: now_clock_label(),
+                success: true,
+                unread: true,
+                action: Some(NotificationAction::RevealFiles {
+                    paths: batch.paths,
+                    fallback_dir: batch.fallback_dir,
+                }),
+                approval: None,
+            };
+            self.record_local_notification_with_sound(record, !batch.is_update);
+            changed = true;
+        }
+        changed
+    }
+
+    /// Snapshot consumed by the floating notification window.
+    pub(crate) fn notification_toast_record(&self) -> Option<NotificationRecord> {
+        self.notification_toast
+            .as_ref()
+            .map(|toast| toast.record.clone())
+    }
+
+    /// Pauses or resumes the active toast while the pointer is over it.
+    pub(crate) fn set_notification_toast_hovered(
+        &mut self,
+        hovered: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.notification_toast_hovered == hovered {
+            return;
+        }
+        self.notification_toast_hovered = hovered;
+        let now = Instant::now();
+        if let Some(toast) = self.notification_toast.as_mut() {
+            if hovered {
+                toast.pause(now);
+            } else {
+                toast.resume(now);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Dismisses the active toast and advances to the queued one.
+    pub(crate) fn dismiss_notification_toast(&mut self, cx: &mut Context<Self>) {
+        self.advance_notification_toast();
+        self.sync_notification_toast_window();
+        cx.notify();
+    }
+
+    /// Executes the active toast's action and advances the queue.
+    pub(crate) fn activate_notification_toast(&mut self, cx: &mut Context<Self>) {
+        let Some(active) = self.notification_toast.take() else {
+            return;
+        };
+        let action = active.record.action;
+        self.notification_toast_hovered = false;
+        self.show_next_notification_toast();
+        self.sync_notification_toast_window();
+        if let Some(action) = action {
+            let opens_main = matches!(
+                action,
+                NotificationAction::OpenTab { .. } | NotificationAction::ApproveTransfer { .. }
+            );
+            if matches!(action, NotificationAction::ApproveTransfer { .. }) {
+                self.tab = Tab::Notifications;
+            }
+            self.run_notification_action(action, cx);
+            if opens_main {
+                crate::tray::show_panel();
+            }
+        }
+        cx.notify();
+    }
+
+    /// Resolves a pending incoming file offer and updates its history card.
+    fn respond_to_file_offer(&mut self, offer_id: u64, accept: bool, cx: &mut Context<Self>) {
+        if self.service.respond_file_offer(offer_id, accept) {
+            self.notification_history.resolve_approval(offer_id, accept);
+            self.pending_approvals.retain(|item| item.offer_id != offer_id);
+            let message = if accept {
+                "已接受文件传输，正在准备接收…"
+            } else {
+                "已拒绝本次文件传输"
+            };
+            self.push_log(if accept {
+                LogEntry::info(message)
+            } else {
+                LogEntry::warn(message)
+            });
+            self.banner = Some(Banner::transient("文件传输", message));
+        } else {
+            self.banner = Some(Banner::error("回应文件传输请求失败：接收服务未运行或请求已过期"));
+            if !self.service.is_running() {
+                self.pending_approvals.retain(|item| item.offer_id != offer_id);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Executes the click action attached to a local notification history card.
+    fn run_notification_action(&mut self, action: NotificationAction, cx: &mut Context<Self>) {
+        match action {
+            NotificationAction::RevealFiles {
+                paths,
+                fallback_dir,
+            } => {
+                let fallback = std::path::PathBuf::from(fallback_dir);
+                let target = paths
+                    .first()
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| fallback.clone());
+                crate::tray::reveal_in_explorer(&target, &fallback);
+            }
+            NotificationAction::OpenPhoneApp {
+                peer_did,
+                peer_addr,
+                package_name,
+                app_name,
+            } => {
+                self.open_app_from_notification(
+                    crate::tray::ToastActivation {
+                        peer_did,
+                        peer_addr,
+                        package_name,
+                        app_name,
+                    },
+                    cx,
+                );
+            }
+            NotificationAction::CopyClipboardText { text } => {
+                match SystemPasteboard::new().write_text_local_only(&text) {
+                    Ok(()) => {
+                        self.banner = Some(Banner::transient("已复制", "剪贴板内容已写回本机"));
+                        self.push_log(LogEntry::info("已从通知中心复制剪贴板内容"));
+                    }
+                    Err(error) => {
+                        self.banner = Some(Banner::error(format!("复制失败：{error}")));
+                    }
+                }
+            }
+            NotificationAction::OpenTab { tab } => {
+                let next = match tab.as_str() {
+                    "clipboard" => Some(Tab::Clipboard),
+                    "share" => Some(Tab::Share),
+                    "transfers" => Some(Tab::Transfers),
+                    "notifications" => Some(Tab::Notifications),
+                    "desktop" => Some(Tab::Desktop),
+                    "settings" => Some(Tab::Settings),
+                    _ => None,
+                };
+                if let Some(next) = next {
+                    self.switch_tab(next, cx);
+                }
+            }
+            NotificationAction::ApproveTransfer { offer_id } => {
+                if self.pending_approvals.iter().any(|item| item.offer_id == offer_id) {
+                    self.banner = Some(Banner {
+                        severity: ui::Severity::Warning,
+                        title: Some("文件传输请求".to_owned()),
+                        message: "请在通知卡片中点「接收」或「拒绝」完成确认".to_owned(),
+                        action: None,
+                        expires: None,
+                    });
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Toggles the sidebar fold state, animating the width with a nonlinear
+    /// ease when the OS allows motion.
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        let current = self.sidebar_transition.map_or_else(
+            || {
+                if self.settings.sidebar_collapsed {
+                    64.0
+                } else {
+                    f32::from(self.settings.effective_sidebar_width())
+                }
+            },
+            |transition| transition.to,
+        );
+        self.settings.sidebar_collapsed = !self.settings.sidebar_collapsed;
+        self.settings.save();
+        let target = if self.settings.sidebar_collapsed {
+            64.0
+        } else {
+            f32::from(self.settings.effective_sidebar_width())
+        };
+        self.sidebar_transition_epoch = self.sidebar_transition_epoch.wrapping_add(1);
+        let epoch = self.sidebar_transition_epoch;
+        if crate::tray::animations_enabled() && (target - current).abs() > 0.5 {
+            self.sidebar_transition = Some(SidebarTransition {
+                from: current,
+                to: target,
+                epoch,
+            });
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(SIDEBAR_ANIMATION + Duration::from_millis(10))
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    if view
+                        .sidebar_transition
+                        .is_some_and(|transition| transition.epoch == epoch)
+                    {
+                        view.sidebar_transition = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        } else {
+            self.sidebar_transition = None;
+        }
+        cx.notify();
+    }
+
     #[cfg(test)]
     fn adjust_sidebar_width(&mut self, delta: f32) {
         if self.settings.sidebar_collapsed {
@@ -2909,11 +3671,17 @@ impl RootView {
         if events.is_empty() {
             return false;
         }
-        let mut changed = false;
         for event in events {
-            self.localsend.apply(&event);
-            changed = true;
-            match event {
+            self.handle_localsend_event(event);
+        }
+        true
+    }
+
+    /// Applies one LocalSend event and feeds its user-visible outcome through
+    /// the shared notification presentation funnel.
+    fn handle_localsend_event(&mut self, event: LocalSendEvent) {
+        self.localsend.apply(&event);
+        match event {
                 LocalSendEvent::Discovered(device) => {
                     if let Some((_, keys)) = self.refresh_localsend.as_mut() {
                         let key = device.key();
@@ -2941,13 +3709,16 @@ impl RootView {
                             session.sender.alias
                         )));
                     }
-                    self.banner = Some(Banner::transient(
-                        if auto {
-                            "正在接收文件"
+                    self.record_local_notification(NotificationRecord {
+                        id: notification_uid("localsend-incoming"),
+                        category: NotificationCategory::FileReceive,
+                        title: if auto {
+                            "正在接收文件".to_owned()
                         } else {
-                            "收到文件传输请求"
+                            "收到文件传输请求".to_owned()
                         },
-                        if auto {
+                        subtitle: Some(format!("LocalSend · {}", session.sender.alias)),
+                        body: if auto {
                             format!("{} 正在发送 {count} 个文件", session.sender.alias)
                         } else {
                             format!(
@@ -2955,7 +3726,14 @@ impl RootView {
                                 session.sender.alias
                             )
                         },
-                    ));
+                        time_label: now_clock_label(),
+                        success: true,
+                        unread: true,
+                        action: Some(NotificationAction::OpenTab {
+                            tab: "transfers".to_owned(),
+                        }),
+                        approval: None,
+                    });
                 }
                 LocalSendEvent::ReceiveUpdate(session) => {
                     let _ = session;
@@ -3000,22 +3778,32 @@ impl RootView {
                         session.files.len()
                     )));
                     self.finish_localsend_receive_island(&session);
-                    if self.settings.localsend_auto_finish {
-                        self.banner = None;
-                    } else {
-                        self.banner = Some(Banner::transient(
-                            "已接收文件",
-                            format!(
-                                "{} 发来的 {} 个文件已保存到接收目录",
-                                session.sender.alias,
-                                session.files.len()
-                            ),
-                        ));
-                    }
-                    crate::tray::notify(
-                        "已接收文件",
-                        &format!("LocalSend · {}", session.sender.alias),
-                    );
+                    let saved_paths: Vec<String> = session
+                        .files
+                        .iter()
+                        .filter_map(|file| file.saved_path.clone())
+                        .collect();
+                    let fallback_dir =
+                        self.settings.inbox_dir().to_string_lossy().into_owned();
+                    self.record_local_notification(NotificationRecord {
+                        id: format!("localsend-received-{}", session.session_id),
+                        category: NotificationCategory::FileReceive,
+                        title: "已接收文件".to_owned(),
+                        subtitle: Some(format!("LocalSend · {}", session.sender.alias)),
+                        body: format!(
+                            "{} 发来的 {} 个文件已保存到接收目录",
+                            session.sender.alias,
+                            session.files.len()
+                        ),
+                        time_label: now_clock_label(),
+                        success: true,
+                        unread: true,
+                        action: Some(NotificationAction::RevealFiles {
+                            paths: saved_paths,
+                            fallback_dir,
+                        }),
+                        approval: None,
+                    });
                 }
                 LocalSendEvent::ReceiveRemoved(_) => {}
                 LocalSendEvent::SendUpdate { task_id, snapshot } => {
@@ -3052,7 +3840,7 @@ impl RootView {
                                 Transfer {
                                     direction: Direction::Outbound,
                                     name: label.clone(),
-                                    size,
+                                    size: size.clone(),
                                     peer: Some(format!("{target_name} · LocalSend")),
                                     path: local_paths.first().cloned(),
                                 },
@@ -3072,14 +3860,22 @@ impl RootView {
                             "LocalSend 已发送到 {target_name}（{}）",
                             snapshot.files.len()
                         )));
-                        if self.settings.localsend_auto_finish {
-                            self.banner = None;
-                        } else {
-                            self.banner = Some(Banner::transient(
-                                "发送完成",
-                                format!("已通过 LocalSend 发送到 {target_name}"),
-                            ));
-                        }
+                        self.record_local_notification(NotificationRecord {
+                            id: format!("localsend-sent-{task_id}"),
+                            category: NotificationCategory::FileSend,
+                            title: "发送完成".to_owned(),
+                            subtitle: Some(format!("LocalSend · {target_name}")),
+                            body: format!(
+                                "已通过 LocalSend 发送到 {target_name} · {size}"
+                            ),
+                            time_label: now_clock_label(),
+                            success: true,
+                            unread: true,
+                            action: Some(NotificationAction::OpenTab {
+                                tab: "transfers".to_owned(),
+                            }),
+                            approval: None,
+                        });
                     } else if snapshot.phase == "cancelled" {
                         self.push_log(LogEntry::warn(format!(
                             "已取消发送到 {target_name} 的 LocalSend 传输"
@@ -3092,8 +3888,20 @@ impl RootView {
                         self.push_log(LogEntry::error(format!(
                             "LocalSend 发送到 {target_name} 失败：{error}"
                         )));
-                        self.banner =
-                            Some(Banner::error(format!("发送到 {target_name} 失败：{error}")));
+                        self.record_local_notification(NotificationRecord {
+                            id: notification_uid("localsend-send-failed"),
+                            category: NotificationCategory::FileSend,
+                            title: "发送失败".to_owned(),
+                            subtitle: Some(format!("LocalSend · {target_name}")),
+                            body: format!("发送到 {target_name} 失败：{error}"),
+                            time_label: now_clock_label(),
+                            success: false,
+                            unread: true,
+                            action: Some(NotificationAction::OpenTab {
+                                tab: "transfers".to_owned(),
+                            }),
+                            approval: None,
+                        });
                     }
                     if shelf_task {
                         self.shelf_local_finished(
@@ -3112,9 +3920,7 @@ impl RootView {
                     };
                     self.push_log(entry);
                 }
-            }
         }
-        changed
     }
 
     /// Evaluates `mc_core::clipboard::should_auto_connect` and initiates mesh connection when due.
@@ -3408,6 +4214,9 @@ impl RootView {
                 reporting_service.report_received_file(path, name, bytes);
             })),
             sync_clipboard,
+            // The GPUI host polls its own clipboard, so the mirror loop must not
+            // import the macOS-only external clipboard command path.
+            external_clipboard: false,
         })
     }
 
@@ -3787,17 +4596,38 @@ impl RootView {
         let scale = self.current_app_display_scale();
         let viewport = initial_app_viewport(scale);
         let primary = crate::mirror::MirrorSession::start(options, gpui::size(420, 880), 0.0);
-        let Some(opener) = primary.link().open_subscreen.clone() else {
+        let link = primary.link();
+        let Some(opener) = link.open_subscreen.clone() else {
             return;
         };
+        let send = Arc::clone(&link.send);
         let volume = self.settings.mirror_default_volume;
         let host = primary.start_app_host(self.settings.windows_hello_unlock);
+        static NEXT_LAUNCH_ID: AtomicU64 = AtomicU64::new(1);
+        let launch_id = NEXT_LAUNCH_ID.fetch_add(1, Ordering::Relaxed);
+        let label_preview = if app_label.is_empty() {
+            "应用接力".to_owned()
+        } else {
+            app_label.clone()
+        };
+        let prompt_state = Arc::new(Mutex::new(
+            crate::mirror::launch_prompt::LaunchPromptState {
+                kind: crate::mirror::launch_prompt::LaunchPromptKind::WaitingUnlock,
+                title: format!("正在打开 {label_preview}"),
+                subtitle: peer.name.clone(),
+                detail: "等待手机解锁…".to_owned(),
+                can_trust_action: false,
+                bound: false,
+            },
+        ));
         let pending = PendingAppWindow {
+            launch_id,
             peer,
             package,
             app_label,
             primary,
             opener,
+            send,
             host,
             viewport,
             scale,
@@ -3806,6 +4636,10 @@ impl RootView {
             hevc_available,
             started_at: Instant::now(),
             last_status_notice: None,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            prompt_state,
+            prompt_window: None,
+            prompt_opening: false,
         };
         self.push_log(LogEntry::info(format!(
             "正在打开 {} 独立应用窗口，等待手机投屏就绪…",
@@ -3813,6 +4647,167 @@ impl RootView {
         )));
         self.pending_app_windows.push(pending);
         cx.notify();
+    }
+
+    /// Shows or updates the centered main-screen prompt for a pending app launch.
+    fn show_pending_launch_prompt(
+        &mut self,
+        index: usize,
+        state: crate::mirror::launch_prompt::LaunchPromptState,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self.pending_app_windows.get_mut(index) else {
+            return;
+        };
+        if let Ok(mut guard) = pending.prompt_state.lock() {
+            *guard = state;
+        }
+        if let Some(handle) = pending.prompt_window.as_ref()
+            && handle
+                .update(cx, |view, window, cx| {
+                    view.sync_from_shared();
+                    window.activate_window();
+                    cx.notify();
+                })
+                .is_ok()
+        {
+            return;
+        }
+        pending.prompt_window = None;
+        if pending.prompt_opening {
+            return;
+        }
+        pending.prompt_opening = true;
+        let launch_id = pending.launch_id;
+        let shared = Arc::clone(&pending.prompt_state);
+        let send = Arc::clone(&pending.send);
+        let host = Arc::clone(&pending.host);
+        let cancelled = Arc::clone(&pending.cancelled);
+        let hello_enabled = self.settings.windows_hello_unlock;
+        let title = format!("MiConnectLite · {}", pending.label());
+        let bounds = crate::mirror::launch_prompt::centered_bounds(cx);
+        let on_trust: std::rc::Rc<dyn Fn(bool)> = std::rc::Rc::new(move |bound| {
+            if !hello_enabled {
+                return;
+            }
+            send(if bound {
+                mc_daemon::native_mirror::MirrorInputCommand::TrustUnlock { unlock_ui: true }
+            } else {
+                mc_daemon::native_mirror::MirrorInputCommand::TrustBind { unlock_ui: true }
+            });
+            if let Ok(mut guard) = host.lock() {
+                guard.authenticating = true;
+            }
+        });
+        let on_cancel: std::rc::Rc<dyn Fn(&mut gpui::App)> = std::rc::Rc::new(move |_app| {
+            cancelled.store(true, Ordering::Relaxed);
+        });
+        let opened = cx.open_window(
+            gpui::WindowOptions {
+                window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                is_resizable: false,
+                focus: true,
+                show: true,
+                kind: gpui::WindowKind::Normal,
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some(title.into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            move |_window, cx| {
+                cx.new(|_cx| {
+                    crate::mirror::launch_prompt::AppLaunchPromptView::new(
+                        shared,
+                        Some(on_trust),
+                        Some(on_cancel),
+                    )
+                })
+            },
+        );
+        cx.spawn(async move |this, cx| {
+            if let Ok(handle) = opened.await {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(pending) = this
+                        .pending_app_windows
+                        .iter_mut()
+                        .find(|p| p.launch_id == launch_id)
+                    {
+                        pending.prompt_opening = false;
+                        pending.prompt_window = Some(handle);
+                        let _ = handle.update(cx, |view, window, cx| {
+                            view.sync_from_shared();
+                            window.activate_window();
+                            cx.notify();
+                        });
+                    } else {
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Surfaces a standalone-app launch failure prominently on the main screen
+    /// (updating any existing launch prompt or opening a centered error prompt).
+    fn show_launch_failure_prompt(
+        &mut self,
+        pending: PendingAppWindow,
+        reason: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let label = pending.label();
+        let title = format!("无法打开 {label}");
+        self.banner = Some(Banner::error(format!("{title}：{reason}")));
+        self.push_log(LogEntry::error(format!("独立应用窗口失败：{reason}")));
+
+        let error_state = crate::mirror::launch_prompt::LaunchPromptState {
+            kind: crate::mirror::launch_prompt::LaunchPromptKind::Error,
+            title: title.clone(),
+            subtitle: pending.peer.name.clone(),
+            detail: reason.to_owned(),
+            can_trust_action: false,
+            bound: false,
+        };
+        if let Some(handle) = pending.prompt_window.as_ref()
+            && handle
+                .update(cx, |view, window, cx| {
+                    view.set_state(error_state.clone());
+                    window.activate_window();
+                    cx.notify();
+                })
+                .is_ok()
+        {
+            return;
+        }
+        let shared = Arc::new(Mutex::new(error_state));
+        let bounds = crate::mirror::launch_prompt::centered_bounds(cx);
+        let opened = cx.open_window(
+            gpui::WindowOptions {
+                window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                is_resizable: false,
+                focus: true,
+                show: true,
+                kind: gpui::WindowKind::Normal,
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some(format!("MiConnectLite · {title}").into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            move |_window, cx| {
+                cx.new(|_cx| {
+                    crate::mirror::launch_prompt::AppLaunchPromptView::new(shared, None, None)
+                })
+            },
+        );
+        cx.spawn(async move |_this, cx| {
+            if let Ok(handle) = opened.await {
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
+            }
+        })
+        .detach();
     }
 
     /// Advances queued direct app-window launches once their private primary
@@ -3825,6 +4820,18 @@ impl RootView {
         let mut changed = false;
         let mut index = 0;
         while index < self.pending_app_windows.len() {
+            if self.pending_app_windows[index]
+                .cancelled
+                .load(Ordering::Relaxed)
+            {
+                let pending = self.pending_app_windows.remove(index);
+                if let Some(handle) = pending.prompt_window.as_ref() {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                }
+                self.push_log(LogEntry::info(format!("已取消打开 {}", pending.label())));
+                changed = true;
+                continue;
+            }
             let status = self.pending_app_windows[index]
                 .host
                 .lock()
@@ -3832,16 +4839,15 @@ impl RootView {
                 .unwrap_or_default();
             if let Some(reason) = status.stopped.clone() {
                 let pending = self.pending_app_windows.remove(index);
-                self.banner = Some(Banner::error(format!(
-                    "无法打开 {}：{reason}",
-                    pending.label()
-                )));
-                self.push_log(LogEntry::error(format!("独立应用窗口失败：{reason}")));
+                self.show_launch_failure_prompt(pending, &reason, cx);
                 changed = true;
                 continue;
             }
             if status.ready() {
                 let pending = self.pending_app_windows.remove(index);
+                if let Some(handle) = pending.prompt_window.as_ref() {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                }
                 if pending.last_status_notice.is_some()
                     && self
                         .banner
@@ -3868,12 +4874,18 @@ impl RootView {
             }
             if status.authenticating || status.locked {
                 let label = self.pending_app_windows[index].label();
+                let peer_name = self.pending_app_windows[index].peer.name.clone();
+                let hello_enabled = self.settings.windows_hello_unlock;
                 let notice = if status.authenticating {
                     format!("正在等待 Windows Hello 解锁确认以打开 {label}…")
                 } else if !status.message.is_empty() && status.message != "手机已锁屏" {
                     format!(
                         "手机处于锁屏状态（{}），解锁后将自动打开 {label}",
                         status.message
+                    )
+                } else if hello_enabled && !status.bound {
+                    format!(
+                        "手机处于锁屏状态，请解锁手机或点击下方按钮在手机上完成跨端解锁绑定后打开 {label}"
                     )
                 } else {
                     format!("手机处于锁屏状态，请先解锁手机后继续打开 {label}")
@@ -3891,7 +4903,25 @@ impl RootView {
                         action: None,
                         expires: None,
                     });
-                    self.push_log(LogEntry::info(notice));
+                    self.push_log(LogEntry::info(notice.clone()));
+                    self.show_pending_launch_prompt(
+                        index,
+                        crate::mirror::launch_prompt::LaunchPromptState {
+                            kind: if status.authenticating {
+                                crate::mirror::launch_prompt::LaunchPromptKind::Authenticating
+                            } else {
+                                crate::mirror::launch_prompt::LaunchPromptKind::WaitingUnlock
+                            },
+                            title: format!("正在打开 {label}"),
+                            subtitle: peer_name,
+                            detail: notice,
+                            can_trust_action: hello_enabled
+                                && status.locked
+                                && !status.authenticating,
+                            bound: status.bound,
+                        },
+                        cx,
+                    );
                     changed = true;
                 }
             }
@@ -3906,11 +4936,7 @@ impl RootView {
                 } else {
                     "等待手机投屏就绪超时，请确认手机已允许投屏并保持解锁"
                 };
-                self.banner = Some(Banner::error(format!(
-                    "无法打开 {}：{reason}",
-                    pending.label()
-                )));
-                self.push_log(LogEntry::error(format!("独立应用窗口失败：{reason}")));
+                self.show_launch_failure_prompt(pending, reason, cx);
                 changed = true;
                 continue;
             }
@@ -4154,14 +5180,17 @@ impl RootView {
             return;
         }
         self.receiver_desired = true;
-        match self.service.start(
-            &self.settings.device_name,
-            self.settings.inbox_dir(),
-            self.settings.clipboard,
-            self.settings.listen_port,
-            self.settings.notification_sync,
-            self.settings.use_account,
-        ) {
+        match self
+            .service
+            .start(crate::service::ServiceStartConfig {
+                name: &self.settings.device_name,
+                inbox: self.settings.inbox_dir(),
+                clipboard: self.settings.clipboard,
+                port: self.settings.listen_port,
+                notification_sync: self.settings.notification_sync,
+                use_account: self.settings.use_account,
+                discoverable_by_everyone: self.settings.discoverable_by_everyone,
+            }) {
             Ok(true) => {
                 self.push_log(LogEntry::info("正在启动互传接收服务…"));
                 self.clipboard_retry
@@ -4179,6 +5208,12 @@ impl RootView {
                 if self.settings.notification_sync {
                     self.notification_sync.state = "waiting_mesh".to_owned();
                 }
+                let require_approval = self
+                    .settings
+                    .notification_prefs
+                    .transfer
+                    .require_transfer_approval;
+                let _ = self.service.set_transfer_approval(require_approval);
             }
             Ok(false) => {
                 // A live worker already owns the receiver; never claim to have
@@ -4307,6 +5342,23 @@ impl RootView {
                 None => {}
             }
         }
+        if SOUND_PICK_DONE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            let picked = SOUND_PICK_RESULT.lock().ok().and_then(|mut guard| guard.take());
+            match picked {
+                Some(Some(path)) => {
+                    self.settings.notification_prefs.sound =
+                        mc_core::notification_center::NotificationSound::CustomFile(path.clone());
+                    self.settings.save();
+                    self.push_log(LogEntry::success(format!("通知提示音已改为 {path}")));
+                    changed = true;
+                }
+                Some(None) => {
+                    self.push_log(LogEntry::info("已取消选择通知提示音"));
+                    changed = true;
+                }
+                None => {}
+            }
+        }
         if FILES_DONE.swap(false, std::sync::atomic::Ordering::SeqCst) {
             let picked = FILES_RESULT.lock().ok().and_then(|mut guard| guard.take());
             match picked {
@@ -4362,8 +5414,76 @@ impl RootView {
                     self.push_log(LogEntry::warn("服务已停止"));
                 }
                 ServiceEvent::WorkerError(error) => self.push_log(LogEntry::error(error)),
+                ServiceEvent::FileTransferProgress(progress) => {
+                    let finished = progress.percent >= 100
+                        || (progress.total_bytes > 0
+                            && progress.transferred_bytes >= progress.total_bytes);
+                    if self.shelf_task.is_some_and(|request_id| {
+                        progress.transfer_id == format!("tx-{request_id}")
+                    }) && progress.total_bytes > 0
+                    {
+                        self.shelf_progress =
+                            Some((progress.transferred_bytes, progress.total_bytes));
+                    }
+                    self.active_transfers
+                        .retain(|item| item.transfer_id != progress.transfer_id);
+                    if !finished {
+                        self.active_transfers.insert(0, progress);
+                        self.active_transfers.truncate(8);
+                    }
+                }
+                ServiceEvent::FileTransferApprovalRequested {
+                    offer_id,
+                    peer_did,
+                    sender_name,
+                    file_count,
+                    total_bytes,
+                    summary,
+                } => {
+                    let sender = if sender_name.trim().is_empty() {
+                        peer_did.clone()
+                    } else {
+                        sender_name.clone()
+                    };
+                    let title = format!("{sender} 请求发送文件");
+                    let body = format!(
+                        "{file_count} 个文件 · {} · {summary}",
+                        format_bytes(total_bytes)
+                    );
+                    self.pending_approvals
+                        .retain(|item| item.offer_id != offer_id);
+                    self.pending_approvals.insert(
+                        0,
+                        PendingApproval {
+                            offer_id,
+                            peer_did,
+                            sender_name,
+                            file_count,
+                            total_bytes,
+                            summary,
+                        },
+                    );
+                    self.pending_approvals.truncate(8);
+                    self.record_local_notification(NotificationRecord {
+                        id: format!("file-offer-{offer_id}"),
+                        category: NotificationCategory::FileApproval,
+                        title,
+                        subtitle: Some("传输前确认".to_owned()),
+                        body,
+                        time_label: now_clock_label(),
+                        success: false,
+                        unread: true,
+                        action: Some(NotificationAction::ApproveTransfer { offer_id }),
+                        approval: Some(ApprovalState::Pending),
+                    });
+                }
                 ServiceEvent::FileReceived { path, name, bytes } => {
                     let size = format_bytes(bytes);
+                    let path_text = path.to_string_lossy().into_owned();
+                    self.active_transfers.retain(|item| {
+                        !(item.direction == TransferDirection::Receive && item.filename == name)
+                    });
+                    self.queue_xiaomi_receive_shelf(&path, name.clone(), bytes);
                     self.transfers.insert(
                         0,
                         Transfer {
@@ -4376,16 +5496,13 @@ impl RootView {
                     );
                     self.transfers.truncate(50);
                     self.push_log(LogEntry::success(format!("已接收 {name}（{size}）")));
-                    self.banner = Some(Banner::transient(
-                        "已接收文件",
-                        format!("{name} · {size}，已保存到接收目录"),
-                    ));
-                    // Windows notification so a transfer is visible even when
-                    // the panel is hidden in the tray.
-                    crate::tray::notify("已接收文件", &format!("{name} · {}", format_bytes(bytes)));
+                    self.queue_received_file_notification(path_text, name, bytes);
                 }
                 ServiceEvent::PeerConnected {
-                    did, same_account, ..
+                    did,
+                    same_account,
+                    addr,
+                    device_type: _,
                 } => {
                     // The peer accepted a connection at the currently
                     // displayed endpoint for this DID. Remember it as
@@ -4401,10 +5518,46 @@ impl RootView {
                     {
                         peer.source = mc_core::peers::PeerSource::Connected;
                     }
+                    if let Ok(socket) = addr.parse::<std::net::SocketAddr>() {
+                        let ip = socket.ip().to_string();
+                        if let Some(peer) = self
+                            .peers
+                            .iter()
+                            .find(|peer| peer.did.eq_ignore_ascii_case(&did))
+                            && peer.ip != ip
+                        {
+                            self.service.forget_stale_did_ip(&did, &ip);
+                        }
+                        if same_account {
+                            let _ = self.service.allow_peer_ip(socket.ip());
+                        }
+                    }
                     self.push_log(LogEntry::info(format!(
                         "设备已连接：{did}{}",
                         if same_account { "（同账号）" } else { "" }
                     )));
+                    let peer_name = self
+                        .peers
+                        .iter()
+                        .find(|peer| peer.did.eq_ignore_ascii_case(&did))
+                        .map(|peer| peer.name.clone())
+                        .unwrap_or_else(|| did.clone());
+                    self.record_local_notification(NotificationRecord {
+                        id: format!("peer-connected-{did}"),
+                        category: NotificationCategory::Connection,
+                        title: "设备已连接".to_owned(),
+                        subtitle: if same_account {
+                            Some("同一小米账号".to_owned())
+                        } else {
+                            None
+                        },
+                        body: format!("{peer_name} · {addr}"),
+                        time_label: now_clock_label(),
+                        success: true,
+                        unread: true,
+                        action: None,
+                        approval: None,
+                    });
                 }
                 ServiceEvent::PeerDisconnected { did } => {
                     self.connected_peers
@@ -4425,6 +5578,24 @@ impl RootView {
                             .apply(ClipboardRetryEvent::PeerDisconnected, self.now_secs());
                     }
                     self.push_log(LogEntry::info(format!("设备已断开：{did}")));
+                    let peer_name = self
+                        .peers
+                        .iter()
+                        .find(|peer| peer.did.eq_ignore_ascii_case(&did))
+                        .map(|peer| peer.name.clone())
+                        .unwrap_or_else(|| did.clone());
+                    self.record_local_notification(NotificationRecord {
+                        id: format!("peer-disconnected-{did}"),
+                        category: NotificationCategory::Connection,
+                        title: "设备已断开".to_owned(),
+                        subtitle: None,
+                        body: peer_name,
+                        time_label: now_clock_label(),
+                        success: false,
+                        unread: true,
+                        action: None,
+                        approval: None,
+                    });
                 }
                 ServiceEvent::MeshSynced { did } => {
                     self.mesh_synced = true;
@@ -4555,16 +5726,33 @@ impl RootView {
                     if self.shelf_task == Some(request_id) {
                         self.shelf_task = None;
                         self.shelf_message = None;
+                        self.shelf_progress = None;
+                        self.shelf_paused = false;
+                        self.service.set_send_paused(false);
                         self.shelf_outcome = Some(crate::drop_shelf::ShelfOutcome::Done {
                             summary: summary.clone(),
+                            open_file: None,
+                            sent: true,
                         });
-                        self.shelf_hide_at = Some(Instant::now() + Duration::from_millis(2800));
+                        self.schedule_shelf_completion_hide();
                     }
                     self.pending_send_name.clear();
-                    self.banner = Some(Banner::transient(
-                        "已发送",
-                        format!("{label} → {peer} · {size}"),
-                    ));
+                    self.active_transfers.retain(|item| {
+                        !(item.direction == TransferDirection::Send
+                            && item.transfer_id == format!("tx-{request_id}"))
+                    });
+                    self.record_local_notification(NotificationRecord {
+                        id: notification_uid("file-sent"),
+                        category: NotificationCategory::FileSend,
+                        title: "已发送".to_owned(),
+                        subtitle: None,
+                        body: format!("{label} → {peer} · {size}"),
+                        time_label: now_clock_label(),
+                        success: true,
+                        unread: true,
+                        action: None,
+                        approval: None,
+                    });
                     self.push_log(LogEntry::success(format!(
                         "已发送 {label} 到 {peer}（{size}）"
                     )));
@@ -4573,11 +5761,27 @@ impl RootView {
                     if self.shelf_task == Some(request_id) {
                         self.shelf_task = None;
                         self.shelf_message = None;
+                        self.shelf_progress = None;
+                        self.shelf_paused = false;
+                        self.service.set_send_paused(false);
                         self.shelf_outcome =
                             Some(crate::drop_shelf::ShelfOutcome::Failed(error.clone()));
                     }
                     self.pending_send_name.clear();
-                    self.banner = Some(Banner::error(error.clone()));
+                    self.record_local_notification(NotificationRecord {
+                        id: notification_uid("file-send-failed"),
+                        category: NotificationCategory::FileSend,
+                        title: "发送失败".to_owned(),
+                        subtitle: None,
+                        body: error.clone(),
+                        time_label: now_clock_label(),
+                        success: false,
+                        unread: true,
+                        action: Some(NotificationAction::OpenTab {
+                            tab: "transfers".to_owned(),
+                        }),
+                        approval: None,
+                    });
                     self.push_log(LogEntry::error(error));
                 }
                 ServiceEvent::PhoneNotification {
@@ -4629,12 +5833,35 @@ impl RootView {
                     }
                     let activation =
                         (!package_name.is_empty()).then(|| crate::tray::ToastActivation {
-                            peer_did,
-                            peer_addr,
-                            package_name,
+                            peer_did: peer_did.clone(),
+                            peer_addr: peer_addr.clone(),
+                            package_name: package_name.clone(),
                             app_name: app_name.clone(),
                         });
-                    crate::tray::notify_phone_app(&toast_title, &toast_body, activation);
+                    let action = activation.as_ref().map(|target| {
+                        NotificationAction::OpenPhoneApp {
+                            peer_did: target.peer_did.clone(),
+                            peer_addr: target.peer_addr.clone(),
+                            package_name: target.package_name.clone(),
+                            app_name: target.app_name.clone(),
+                        }
+                    });
+                    self.record_local_notification(NotificationRecord {
+                        id: notification_uid("phone-message"),
+                        category: NotificationCategory::PhoneMessage,
+                        title: toast_title,
+                        subtitle: Some(if device_name.is_empty() {
+                            "手机通知".to_owned()
+                        } else {
+                            device_name
+                        }),
+                        body: toast_body,
+                        time_label: now_clock_label(),
+                        success: true,
+                        unread: true,
+                        action,
+                        approval: None,
+                    });
                     self.push_log(LogEntry::info(format!(
                         "手机通知：{app_name} {title}{}",
                         if copied.is_some() {
@@ -4703,23 +5930,45 @@ impl RootView {
                     text,
                     char_count,
                 } => {
+                    let peer_name = self
+                        .peers
+                        .iter()
+                        .find(|peer| peer.did.eq_ignore_ascii_case(&source_did))
+                        .map(|peer| peer.name.clone());
+                    let mut body: String = preview.chars().take(160).collect();
+                    if body.is_empty() {
+                        body = format!("收到 {char_count} 个字符");
+                    } else if preview.chars().count() > 160 {
+                        body.push('…');
+                    }
                     self.push_clipboard_log(
                         ClipboardDirection::Incoming,
                         format!("来自 {source_did}（{char_count} 字）"),
-                        text,
+                        text.clone(),
                     );
                     if let Some(entry) = self.clipboard_logs.first_mut() {
-                        entry.peer_name = self
-                            .peers
-                            .iter()
-                            .find(|peer| peer.did.eq_ignore_ascii_case(&source_did))
-                            .map(|peer| peer.name.clone());
+                        entry.peer_name = peer_name.clone();
                         if entry.detail.is_empty() {
                             entry.detail = preview;
                             entry.complete = false;
                         }
                     }
                     self.push_log(LogEntry::info(format!("收到剪贴板（{char_count} 字符）")));
+                    self.record_local_notification(NotificationRecord {
+                        id: notification_uid("clipboard-received"),
+                        category: NotificationCategory::Clipboard,
+                        title: "收到跨设备剪贴板".to_owned(),
+                        subtitle: Some(format!(
+                            "来自 {}",
+                            peer_name.unwrap_or_else(|| source_did.clone())
+                        )),
+                        body,
+                        time_label: now_clock_label(),
+                        success: true,
+                        unread: true,
+                        action: Some(NotificationAction::CopyClipboardText { text }),
+                        approval: None,
+                    });
                 }
                 ServiceEvent::ClipboardSent {
                     sequence,
@@ -4735,6 +5984,7 @@ impl RootView {
                     } else {
                         preview
                     };
+                    let notification_body: String = detail.chars().take(160).collect();
                     self.push_clipboard_log(
                         ClipboardDirection::Outgoing,
                         format!("同步至手机（{channel} #{sequence}）"),
@@ -4749,6 +5999,20 @@ impl RootView {
                     self.push_log(LogEntry::info(format!(
                         "剪贴板已同步（{channel} #{sequence}）"
                     )));
+                    if self.settings.notification_prefs.events.notify_clipboard {
+                        self.notification_history.record(NotificationRecord {
+                            id: notification_uid("clipboard-sent"),
+                            category: NotificationCategory::Clipboard,
+                            title: "剪贴板已同步到手机".to_owned(),
+                            subtitle: Some(format!("{channel} #{sequence}")),
+                            body: notification_body,
+                            time_label: now_clock_label(),
+                            success: true,
+                            unread: false,
+                            action: None,
+                            approval: None,
+                        });
+                    }
                 }
                 ServiceEvent::Log(line) => self.push_log(LogEntry::info(line)),
             }
@@ -4886,6 +6150,12 @@ impl RootView {
                 self.discovering_since = Some(Instant::now());
                 self.next_mesh_discovery_at = Some(Instant::now() + Duration::from_secs(8));
             }
+        }
+        if self.flush_receive_notifications() {
+            changed = true;
+        }
+        if self.tick_notification_toast() {
+            changed = true;
         }
         if self.log.len() > 200 {
             let drop = self.log.len() - 200;
@@ -5054,7 +6324,7 @@ impl RootView {
     }
 
     /// Opens the inbox folder in Explorer.
-    fn open_inbox(&mut self) {
+    pub(crate) fn open_inbox(&mut self) {
         let dir = self.settings.inbox_dir();
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::process::Command::new("explorer").arg(&dir).spawn();
@@ -5461,12 +6731,7 @@ impl RootView {
         let all_peers = self.all_radar_peers();
         let xiaomi_online = self.peers.len();
         let local_online = all_peers.len().saturating_sub(xiaomi_online);
-        let connected: Vec<Peer> = self
-            .peers
-            .iter()
-            .filter(|peer| self.peer_is_connected(&peer.did))
-            .cloned()
-            .collect();
+        let connected = self.connected_xiaomi_peers();
 
         let view_radar = cx.listener(|this, _, _, cx| this.switch_tab(Tab::Share, cx));
         let send_files = cx.listener(|this, _, _, cx| this.switch_tab(Tab::Transfers, cx));
@@ -5801,22 +7066,8 @@ impl RootView {
     fn render_share(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
         use ui::lab;
 
-        let open_inbox = cx.listener(|this, _, _window, _cx| {
-            this.open_inbox();
-        });
         let refresh = cx.listener(|this, _, _window, cx| {
             let _ = this.refresh_all_protocols(cx);
-        });
-        let pick_files = cx.listener(|this, _, _window, cx| {
-            this.pick_files();
-            let _ = cx;
-        });
-        let pick_folders = cx.listener(|this, _, _window, _cx| {
-            this.pick_folders();
-        });
-        let clear_picked = cx.listener(|this, _, _window, cx| {
-            this.picked.clear();
-            cx.notify();
         });
         let probe_manual = cx.listener(|this, _, _window, cx| {
             let addr = this.manual_addr_input.read(cx).text().to_owned();
@@ -6211,18 +7462,19 @@ impl RootView {
                 );
                 let remove_fav = favorite.clone();
                 let mut row_children: Vec<gpui::AnyElement> = vec![
-                    lab::icon_button(
-                        SharedString::from(format!("favorite-star-{idx}")),
-                        "icons/lab-star-filled.svg",
-                        18.0,
-                        30.0,
-                        0xFFC83D,
-                        p,
-                        cx.listener(move |this, _, _window, cx| {
-                            this.remove_favorite_device(&remove_fav);
-                            cx.notify();
-                        }),
-                    ),
+                    div()
+                        .debug_selector({
+                            let id = format!("favorite-star-{idx}");
+                            move || id.clone()
+                        })
+                        .w(px(30.))
+                        .h(px(30.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(lab::svg_icon("icons/lab-star-filled.svg", 18.0, 0xFFC83D))
+                        .into_any_element(),
                     lab::text_block(&favorite.alias, &detail, p),
                 ];
                 if let Some(peer) = ls_peer {
@@ -6246,6 +7498,18 @@ impl RootView {
                         }),
                     ));
                 }
+                row_children.push(lab::icon_button(
+                    SharedString::from(format!("favorite-remove-{idx}")),
+                    "icons/dismiss-regular.svg",
+                    16.0,
+                    30.0,
+                    p.text_secondary,
+                    p,
+                    cx.listener(move |this, _, _window, cx| {
+                        this.remove_favorite_device(&remove_fav);
+                        cx.notify();
+                    }),
+                ));
                 fav_rows.push(lab::row(idx + 1 == favorites.len(), p, row_children));
             }
             blocks.push(lab::card(
@@ -6523,108 +7787,6 @@ impl RootView {
             ],
         );
         blocks.push(discovery_card);
-
-        // Shared file staging box.
-        let picked: Vec<String> = self
-            .picked
-            .iter()
-            .map(|path| {
-                path.file_name().map_or_else(
-                    || path.to_string_lossy().to_string(),
-                    |n| n.to_string_lossy().to_string(),
-                )
-            })
-            .collect();
-        let mut send_actions: Vec<gpui::AnyElement> = vec![ui::hyperlink_button(
-            SharedString::from("pick-folders"),
-            Some(ui::Icon::FolderOpen),
-            "选择文件夹…",
-            !busy,
-            p,
-            pick_folders,
-        )];
-        if has_files {
-            send_actions.push(ui::hyperlink_button(
-                SharedString::from("clear-picked"),
-                Some(ui::Icon::Dismiss),
-                "清除",
-                true,
-                p,
-                clear_picked,
-            ));
-        }
-        let drag_move = cx.listener(
-            |this, event: &gpui::DragMoveEvent<gpui::ExternalPaths>, _window, cx| {
-                let over = event.bounds.contains(&event.event.position);
-                let flag = this.hover_flag_by("send-box-drag");
-                if flag.get() != over {
-                    flag.set(over);
-                    cx.notify();
-                }
-            },
-        );
-        let send_drag_over = ui::hover_flag();
-        send_drag_over.set(self.hover_flag_by("send-box-drag").get() && cx.has_active_drag());
-        let send_hover = self.hover_flag_by("send-box-hover");
-        let send_hover_listener = cx.listener(|this, hovered: &bool, _window, cx| {
-            let flag = this.hover_flag_by("send-box-hover");
-            if flag.get() != *hovered {
-                flag.set(*hovered);
-                cx.notify();
-            }
-        });
-        let send_card = lab::card(
-            "share-send",
-            p,
-            vec![
-                lab::card_title("发送文件", send_actions, p),
-                ui::send_box(
-                    &picked,
-                    busy,
-                    &send_hover,
-                    &send_drag_over,
-                    p,
-                    ui::SendBoxHandlers {
-                        pick: Box::new(pick_files),
-                        hover: Box::new(send_hover_listener),
-                        drag_move: Box::new(drag_move),
-                        drop: Box::new(cx.listener(
-                            |this, paths: &gpui::ExternalPaths, _window, cx| {
-                                this.hover_flag_by("send-box-drag").set(false);
-                                this.handle_drop(paths.paths(), cx);
-                            },
-                        )),
-                    },
-                ),
-            ],
-        );
-        blocks.push(send_card);
-
-        // Recent transfers.
-        let history_card = lab::card(
-            "share-history",
-            p,
-            vec![
-                lab::card_title(
-                    "最近传输",
-                    vec![ui::hyperlink_button(
-                        SharedString::from("open-inbox"),
-                        Some(ui::Icon::FolderOpen),
-                        "打开接收目录",
-                        true,
-                        p,
-                        open_inbox,
-                    )],
-                    p,
-                ),
-                self.transfer_history(
-                    "手机和 LocalSend 设备发来的文件、以及本机发出的文件都会显示在这里",
-                    p,
-                    cx,
-                ),
-            ],
-        );
-        blocks.push(history_card);
 
         self.scroll_page("share-scroll", vec![lab::stack(blocks)], None, p, cx)
     }
@@ -7208,8 +8370,7 @@ impl RootView {
                 .child(text.to_owned())
                 .into_any_element()
         };
-        let mut items: Vec<gpui::AnyElement> = Vec::new();
-        items.push(ui::section_header("通知同步", []));
+        let mut items: Vec<gpui::AnyElement> = vec![ui::section_header("通知同步", [])];
         items.push(ui::card(
             "card-notif-sync",
             p,
@@ -8045,7 +9206,7 @@ impl RootView {
         )
     }
 
-    /// Tab: 设置 — sub-pages (常规 / 协议 / 账号 / 诊断 / 接收与悬浮岛 / 关于)
+    /// Tab: 设置 — sub-pages (常规 / 协议 / 通知与隐私 / 账号 / 诊断 / 接收与悬浮岛 / 关于)
     /// switched inside the same window.
     fn render_settings(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
         let tabs: Vec<gpui::AnyElement> = SettingsSection::ALL
@@ -8114,6 +9275,7 @@ impl RootView {
             SettingsSection::Account => unreachable!(),
             SettingsSection::General => self.settings_general(p, cx),
             SettingsSection::Protocol => self.settings_protocol(p, cx),
+            SettingsSection::Privacy => self.settings_privacy(p, cx),
             SettingsSection::Diagnostics => self.settings_diagnostics(p, cx),
             SettingsSection::Receive => self.settings_receive(p, cx),
             SettingsSection::About => self.settings_about(p, cx),
@@ -8826,6 +9988,489 @@ impl RootView {
         ]
     }
 
+    /// Settings → 通知与隐私: notification presentation, sound, event toggles,
+    /// transfer approval and the Xiaomi device identity advertised to phones.
+    fn settings_privacy(&self, p: &ui::Palette, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        let prefs = &self.settings.notification_prefs;
+
+        // Presentation style.
+        let mut style_chips: Vec<gpui::AnyElement> = Vec::new();
+        for (style, key, label) in [
+            (
+                NotificationStyle::Custom,
+                "custom",
+                "Fluent 本机提示",
+            ),
+            (NotificationStyle::System, "system", "系统通知"),
+            (NotificationStyle::Off, "off", "关闭弹窗"),
+        ] {
+            let active = prefs.style == style;
+            style_chips.push(
+                div()
+                    .id(SharedString::from(format!("notification-style-{key}")))
+                    .h(px(30.))
+                    .px(px(12.))
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .bg(argb(if active { p.accent } else { p.control }))
+                    .text_size(px(ui::BODY.size))
+                    .line_height(px(ui::BODY.line))
+                    .font_weight(if active {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::NORMAL
+                    })
+                    .text_color(argb(if active {
+                        p.on_accent
+                    } else {
+                        p.text_secondary
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.update_notification_preferences(|prefs| prefs.style = style);
+                        cx.notify();
+                    }))
+                    .child(label)
+                    .into_any_element(),
+            );
+        }
+
+        // Auto-dismiss duration for the local Fluent banner.
+        let mut duration_chips: Vec<gpui::AnyElement> = Vec::new();
+        for seconds in [4_u16, 6, 8, 12] {
+            let active = prefs.effective_duration_secs() == seconds;
+            duration_chips.push(
+                div()
+                    .id(SharedString::from(format!("notification-duration-{seconds}")))
+                    .h(px(28.))
+                    .px(px(10.))
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .bg(argb(if active { p.accent } else { p.control }))
+                    .text_size(px(ui::CAPTION.size))
+                    .line_height(px(ui::CAPTION.line))
+                    .text_color(argb(if active {
+                        p.on_accent
+                    } else {
+                        p.text_secondary
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.update_notification_preferences(|prefs| {
+                            prefs.duration_secs = seconds;
+                        });
+                        cx.notify();
+                    }))
+                    .child(format!("{seconds} 秒"))
+                    .into_any_element(),
+            );
+        }
+
+        // System sound presets.
+        let mut sound_chips: Vec<gpui::AnyElement> = Vec::new();
+        for (preset, key, label) in [
+            (
+                mc_core::notification_center::SystemSoundPreset::Default,
+                "default",
+                "默认",
+            ),
+            (
+                mc_core::notification_center::SystemSoundPreset::Mail,
+                "mail",
+                "邮件",
+            ),
+            (
+                mc_core::notification_center::SystemSoundPreset::Reminder,
+                "reminder",
+                "提醒",
+            ),
+            (
+                mc_core::notification_center::SystemSoundPreset::Im,
+                "im",
+                "即时通讯",
+            ),
+            (
+                mc_core::notification_center::SystemSoundPreset::Chime,
+                "chime",
+                "提示音",
+            ),
+        ] {
+            let active = matches!(
+                &prefs.sound,
+                mc_core::notification_center::NotificationSound::System(selected)
+                    if *selected == preset
+            );
+            sound_chips.push(
+                div()
+                    .id(SharedString::from(format!("notification-sound-preset-{key}")))
+                    .h(px(28.))
+                    .px(px(10.))
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .bg(argb(if active { p.accent } else { p.control }))
+                    .text_size(px(ui::CAPTION.size))
+                    .line_height(px(ui::CAPTION.line))
+                    .text_color(argb(if active {
+                        p.on_accent
+                    } else {
+                        p.text_secondary
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.update_notification_preferences(|prefs| {
+                            prefs.sound =
+                                mc_core::notification_center::NotificationSound::System(preset);
+                        });
+                        cx.notify();
+                    }))
+                    .child(label)
+                    .into_any_element(),
+            );
+        }
+        let custom_sound_label = match &prefs.sound {
+            mc_core::notification_center::NotificationSound::CustomFile(path) => path.clone(),
+            mc_core::notification_center::NotificationSound::System(_) => {
+                "当前使用系统预设".to_owned()
+            }
+        };
+        let pick_sound = cx.listener(|_this, _, _window, _cx| {
+            if !SERVICE_ENABLED.load(Ordering::SeqCst) {
+                return; // headless tests must not open a native dialog
+            }
+            NATIVE_DIALOG_ACTIVE.store(true, Ordering::SeqCst);
+            std::thread::spawn(|| {
+                let picked = crate::tray::pick_sound_file("选择通知提示音")
+                    .map(|path| path.to_string_lossy().into_owned());
+                if let Ok(mut slot) = SOUND_PICK_RESULT.lock() {
+                    *slot = Some(picked);
+                }
+                NATIVE_DIALOG_ACTIVE.store(false, Ordering::SeqCst);
+                SOUND_PICK_DONE.store(true, Ordering::SeqCst);
+            });
+        });
+
+        // Xiaomi device identity advertised to phones.
+        let current_device_type = self.settings.effective_device_type();
+        let mut device_chips: Vec<gpui::AnyElement> = Vec::new();
+        for option in mc_proto::platform::COMPUTER_DEVICE_IDENTITIES {
+            let active = current_device_type == option.device_type;
+            let label = option.label;
+            device_chips.push(
+                div()
+                    .id(SharedString::from(format!(
+                        "privacy-device-type-{}",
+                        option.slug
+                    )))
+                    .h(px(30.))
+                    .px(px(12.))
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .bg(argb(if active { p.accent } else { p.control }))
+                    .text_size(px(ui::CAPTION.size))
+                    .line_height(px(ui::CAPTION.line))
+                    .font_weight(if active {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::NORMAL
+                    })
+                    .text_color(argb(if active {
+                        p.on_accent
+                    } else {
+                        p.text_secondary
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let effective =
+                            mc_proto::platform::set_lyra_device_type(option.device_type);
+                        if this.settings.device_type == effective {
+                            return;
+                        }
+                        this.settings.device_type = effective;
+                        this.settings.save();
+                        let running = this.service.is_running() || this.status != Status::Stopped;
+                        if running {
+                            this.push_log(LogEntry::info(format!(
+                                "设备身份已切换为 {label}，正在重启接收服务…"
+                            )));
+                            this.restart_service();
+                        } else {
+                            this.push_log(LogEntry::info(format!(
+                                "设备身份已切换为 {label}，将在启动接收服务后生效"
+                            )));
+                        }
+                        cx.notify();
+                    }))
+                    .child(label)
+                    .into_any_element(),
+            );
+        }
+        let device_preview = mc_proto::platform::device_identity_option(current_device_type)
+            .map(|option| {
+                format!(
+                    "手机端预览：{} · 上报型号 {} · lyraDeviceType {}",
+                    option.phone_card_preview,
+                    mc_proto::platform::model_name_for_device_type(option.device_type),
+                    option.device_type
+                )
+            })
+            .unwrap_or_default();
+
+        vec![
+            ui::section_header("通知与隐私", []),
+            ui::card(
+                "card-notification-prefs",
+                p,
+                [
+                    Self::settings_heading("通知样式"),
+                    Self::settings_caption(
+                        "「本机提示」在应用内显示可自动收起的 Fluent 提示条；「系统通知」交给 Windows 通知中心；「关闭弹窗」不打扰你。手机锁屏通知同步仍由「通知」页的开关单独控制。",
+                        p.text_secondary,
+                    ),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.))
+                        .children(style_chips)
+                        .into_any_element(),
+                    Self::settings_divider(p),
+                    Self::settings_heading("本机提示停留时长"),
+                    Self::settings_caption(
+                        "仅影响 Fluent 本机提示条；系统通知的停留时间由操作系统决定。",
+                        p.text_secondary,
+                    ),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.))
+                        .children(duration_chips)
+                        .into_any_element(),
+                ],
+            ),
+            div().h(px(8.)).into_any_element(),
+            ui::card(
+                "card-notification-events",
+                p,
+                [
+                    Self::settings_heading("事件与传输授权"),
+                    self.switch_row(
+                        "notify-file-receive",
+                        (
+                            "文件接收通知",
+                            "手机或电脑发来的文件接收完成时提醒",
+                        ),
+                        prefs.transfer.notify_file_receive,
+                        p,
+                        cx.listener(|this, _, _window, cx| {
+                            this.update_notification_preferences(|prefs| {
+                                prefs.transfer.notify_file_receive =
+                                    !prefs.transfer.notify_file_receive;
+                            });
+                            cx.notify();
+                        }),
+                        cx,
+                    ),
+                    Self::settings_divider(p),
+                    self.switch_row(
+                        "notify-file-send",
+                        ("文件发送通知", "向手机或电脑发送文件完成时提醒"),
+                        prefs.transfer.notify_file_send,
+                        p,
+                        cx.listener(|this, _, _window, cx| {
+                            this.update_notification_preferences(|prefs| {
+                                prefs.transfer.notify_file_send =
+                                    !prefs.transfer.notify_file_send;
+                            });
+                            cx.notify();
+                        }),
+                        cx,
+                    ),
+                    Self::settings_divider(p),
+                    self.switch_row(
+                        "notify-require-approval",
+                        (
+                            "接收文件前询问",
+                            "不自动接收来件，接收前需确认；更改后立即作用于运行中的接收服务",
+                        ),
+                        prefs.transfer.require_transfer_approval,
+                        p,
+                        cx.listener(|this, _, _window, cx| {
+                            this.update_notification_preferences(|prefs| {
+                                prefs.transfer.require_transfer_approval =
+                                    !prefs.transfer.require_transfer_approval;
+                            });
+                            let require =
+                                this.settings.notification_prefs.transfer.require_transfer_approval;
+                            if this.service.is_running()
+                                && !this.service.set_transfer_approval(require)
+                            {
+                                this.push_log(LogEntry::warn(
+                                    "传输授权设置已保存，但未能即时更新运行中的接收服务，请重启服务",
+                                ));
+                            }
+                            cx.notify();
+                        }),
+                        cx,
+                    ),
+                    Self::settings_divider(p),
+                    self.switch_row(
+                        "notify-connection",
+                        ("连接状态通知", "设备连接或断开时提醒"),
+                        prefs.events.notify_connection,
+                        p,
+                        cx.listener(|this, _, _window, cx| {
+                            this.update_notification_preferences(|prefs| {
+                                prefs.events.notify_connection =
+                                    !prefs.events.notify_connection;
+                            });
+                            cx.notify();
+                        }),
+                        cx,
+                    ),
+                    Self::settings_divider(p),
+                    self.switch_row(
+                        "notify-clipboard",
+                        ("剪贴板同步通知", "收到跨设备剪贴板时提醒；在手机端复制的内容可能包含敏感文本"),
+                        prefs.events.notify_clipboard,
+                        p,
+                        cx.listener(|this, _, _window, cx| {
+                            this.update_notification_preferences(|prefs| {
+                                prefs.events.notify_clipboard =
+                                    !prefs.events.notify_clipboard;
+                            });
+                            cx.notify();
+                        }),
+                        cx,
+                    ),
+                    Self::settings_divider(p),
+                    self.switch_row(
+                        "notify-phone-messages",
+                        ("手机通知镜像提醒", "同步的手机锁屏通知到达时提醒；需在「通知」页开启通知同步"),
+                        prefs.events.notify_phone_messages,
+                        p,
+                        cx.listener(|this, _, _window, cx| {
+                            this.update_notification_preferences(|prefs| {
+                                prefs.events.notify_phone_messages =
+                                    !prefs.events.notify_phone_messages;
+                            });
+                            cx.notify();
+                        }),
+                        cx,
+                    ),
+                ],
+            ),
+            div().h(px(8.)).into_any_element(),
+            ui::card(
+                "card-notification-sound",
+                p,
+                [
+                    Self::settings_heading("提示音"),
+                    self.switch_row(
+                        "notification-sound-enabled",
+                        ("播放提示音", "按下方事件开关与声音类别播放本机提示音"),
+                        prefs.sound_enabled,
+                        p,
+                        cx.listener(|this, _, _window, cx| {
+                            this.update_notification_preferences(|prefs| {
+                                prefs.sound_enabled = !prefs.sound_enabled;
+                            });
+                            cx.notify();
+                        }),
+                        cx,
+                    ),
+                    Self::settings_divider(p),
+                    Self::settings_caption("系统预设", p.text_secondary),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.))
+                        .children(sound_chips)
+                        .into_any_element(),
+                    Self::settings_caption("自定义 WAV 文件", p.text_secondary),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_size(px(ui::CAPTION.size))
+                                .line_height(px(ui::CAPTION.line))
+                                .text_color(argb(p.text_secondary))
+                                .child(custom_sound_label),
+                        )
+                        .child(ui::button(
+                            "notification-sound-pick",
+                            "选择 WAV 文件…",
+                            ui::ButtonVariant::Standard,
+                            p,
+                            pick_sound,
+                        ))
+                        .into_any_element(),
+                    Self::settings_caption(
+                        "自定义提示音仅支持 WAV；播放失败时静默忽略，不影响通知历史。",
+                        p.muted(),
+                    ),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(ui::button(
+                            "notification-sound-preview",
+                            "试听",
+                            ui::ButtonVariant::Standard,
+                            p,
+                            cx.listener(|this, _, _, cx| {
+                                let prefs = this.settings.notification_prefs.clone();
+                                play_notification_sound(&prefs);
+                                cx.notify();
+                            }),
+                        ))
+                        .into_any_element(),
+                ],
+            ),
+            div().h(px(8.)).into_any_element(),
+            ui::card(
+                "card-privacy-device",
+                p,
+                [
+                    Self::settings_heading("小米互传设备身份"),
+                    Self::settings_caption(
+                        "选择本机在小米账号设备列表和手机互传卡片里呈现的设备类型。更改会立即保存；若接收服务正在运行，会自动重启服务以新的身份重新广播。",
+                        p.text_secondary,
+                    ),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.))
+                        .children(device_chips)
+                        .into_any_element(),
+                    Self::settings_caption(&device_preview, p.accent_text),
+                    Self::settings_divider(p),
+                    Self::settings_heading("本地数据"),
+                    Self::settings_caption(
+                        "通知历史只保存在本机内存中（最多 80 条），不写入云端，也不会上传到手机；关闭应用后清空。通知正文、剪贴板预览和手机通知内容不会发送到任何第三方服务。",
+                        p.text_secondary,
+                    ),
+                ],
+            ),
+        ]
+    }
+
     /// Settings → 接收与悬浮岛.
     fn settings_receive(&self, p: &ui::Palette, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
         let pick_inbox = cx.listener(|_this, _, _window, _cx| {
@@ -9496,8 +11141,8 @@ impl RootView {
             .debug_selector(|| "log-tooltip".into())
             .absolute()
             .left(px(LOG_MARGIN))
+            .right(px(LOG_MARGIN))
             .bottom(px(LOG_BOTTOM_INSET + LOG_GAP))
-            .w(px(ui::PANEL_W - 2.0 * LOG_MARGIN))
             .max_h(px(LOG_MAX_H))
             .rounded(px(8.))
             .bg(argb(p.bg_tertiary))
@@ -9592,20 +11237,16 @@ impl Render for RootView {
             }
         }
 
-        // Keep the panel at its design size: Aero Snap (dragging the titlebar
-        // to a screen edge) can leave the window stretched, and Win32-side
-        // SetWindowPos does not always make gpui re-lay out the content.
-        let design = gpui::size(px(ui::PANEL_W), px(ui::PANEL_H));
-        if _window.bounds().size != design {
-            _window.resize(design);
-        }
-
         if let LoginView::Waiting { matrix, tips } = &self.login {
             let matrix = matrix.clone();
             let tips = tips.clone();
             return self.render_login(&p, &matrix, &tips, cx);
         }
 
+        let transition = self
+            .sidebar_transition
+            .filter(|_| crate::tray::animations_enabled());
+        let labels_collapsed = self.settings.sidebar_collapsed && transition.is_none();
         let on_select = cx.listener(|this, index: &u8, _window, cx| {
             this.switch_tab(Tab::from_index(*index), cx);
         });
@@ -9613,7 +11254,7 @@ impl Render for RootView {
             self.tab.index(),
             self.tab_previous.index(),
             &p,
-            self.settings.sidebar_collapsed,
+            labels_collapsed,
             move |index, window, cx| on_select(&index, window, cx),
         );
         let dismiss_banner = cx.listener(|this, _, _window, cx| {
@@ -9621,6 +11262,7 @@ impl Render for RootView {
             cx.notify();
         });
         let nav_drag = cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
+            this.sidebar_transition = None;
             if this.settings.sidebar_collapsed {
                 // Dragging the handle of the icon rail expands it again.
                 this.settings.sidebar_collapsed = false;
@@ -9726,17 +11368,18 @@ impl Render for RootView {
             Vec::new()
         };
 
-        let nav_width = if self.settings.sidebar_collapsed {
+        let expanded_width = f32::from(self.settings.effective_sidebar_width());
+        let target_width = if self.settings.sidebar_collapsed {
             64.0
         } else {
-            f32::from(self.settings.effective_sidebar_width())
+            expanded_width
         };
-        let collapsed = self.settings.sidebar_collapsed;
-        let collapse_click = cx.listener(|this, _, _window, cx| {
-            this.settings.sidebar_collapsed = !this.settings.sidebar_collapsed;
-            this.settings.save();
-            cx.notify();
-        });
+        let content_width = if labels_collapsed {
+            64.0
+        } else {
+            expanded_width
+        };
+        let collapse_click = cx.listener(|this, _, _window, cx| this.toggle_sidebar(cx));
         // Bottom sidebar footer: same padding and icon column as the nav
         // rows above, so the collapse glyph lines up with their icons in both
         // the expanded and the 64px collapsed state.
@@ -9764,7 +11407,7 @@ impl Render for RootView {
                     .justify_center()
                     .child(ui::lab::named_icon("menu", 18.0, p.text_secondary)),
             )
-            .children((!collapsed).then(|| {
+            .children((!labels_collapsed).then(|| {
                 div()
                     .text_size(px(ui::BODY.size))
                     .line_height(px(ui::BODY.line))
@@ -9791,9 +11434,9 @@ impl Render for RootView {
                     .min_h(px(0.))
                     .flex()
                     .flex_row()
-                    .child(
-                        div()
-                            .w(px(nav_width))
+                    .child({
+                        let sidebar_inner = div()
+                            .w(px(content_width))
                             .h_full()
                             .flex()
                             .flex_col()
@@ -9802,13 +11445,13 @@ impl Render for RootView {
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap(px(if collapsed { 0.0 } else { 8.0 }))
+                                    .gap(px(if labels_collapsed { 0.0 } else { 8.0 }))
                                     .pl(px(16.0))
-                                    .pr(px(if collapsed { 0.0 } else { 10.0 }))
+                                    .pr(px(if labels_collapsed { 0.0 } else { 10.0 }))
                                     .pt(px(8.0))
                                     .pb(px(12.0))
                                     .child(ui::brand_logo("nav-brand", 28.0))
-                                    .children((!collapsed).then(|| {
+                                    .children((!labels_collapsed).then(|| {
                                         div()
                                             .flex_1()
                                             .min_w(px(0.))
@@ -9829,8 +11472,31 @@ impl Render for RootView {
                                     .pb(px(8.0))
                                     .flex_shrink_0()
                                     .child(collapse),
-                            ),
-                    )
+                            );
+                        let sidebar = div()
+                            .debug_selector(|| "sidebar-pane".into())
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .child(sidebar_inner);
+                        if let Some(transition) = transition {
+                            sidebar
+                                .with_animation(
+                                    ("sidebar-width", transition.epoch),
+                                    Animation::new(SIDEBAR_ANIMATION)
+                                        .with_easing(gpui::ease_in_out),
+                                    move |el, delta| {
+                                        el.w(px(transition.from
+                                            + (transition.to - transition.from) * delta))
+                                    },
+                                )
+                                .into_any_element()
+                        } else {
+                            sidebar.w(px(target_width)).into_any_element()
+                        }
+                    })
                     .child(
                         div()
                             .id("nav-resize")
@@ -10067,7 +11733,8 @@ mod headless {
         /// panel, and simulated pointer/drop events only reach visible layout).
         fn scroll_into_view(&mut self, scroll_id: &'static str, selector: &'static str) {
             self.draw();
-            let page = self.bounds(page_selector(Tab::Share));
+            let tab = self.read(|view| view.tab);
+            let page = self.bounds(page_selector(tab));
             let target = self.bounds(selector);
             let delta = (top(target) - top(page) - 32.0).max(0.0);
             let view = self.view.clone();
@@ -10242,6 +11909,16 @@ mod headless {
     }
 
     #[test]
+    fn user_resized_panel_keeps_its_window_size_on_redraw() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        let resized = size(px(980.), px(640.));
+        panel.cx.simulate_resize(resized);
+        panel.draw();
+        let actual = panel.cx.update(|window, _| window.bounds().size);
+        assert_eq!(actual, resized);
+    }
+
+    #[test]
     fn share_page_has_the_fluent_frame() {
         let mut panel = Panel::new(gpui::WindowAppearance::Light);
         assert_fixed_frame(&mut panel);
@@ -10285,11 +11962,9 @@ mod headless {
             "{empty:?} below {radar_card:?}"
         );
 
-        // Discovery settings precede the send card, whose send box keeps the
-        // full inner width of the card.
+        // Discovery settings follow the device cards; the radar page no longer
+        // renders the separate send-file and recent-transfers cards.
         let discovery = panel.bounds("share-discovery");
-        let send_card = panel.bounds("share-send");
-        let send = panel.bounds("send-box");
         assert!(
             close(left(discovery), content_left(&panel))
                 && close(width(discovery), content_width(&panel))
@@ -10297,23 +11972,8 @@ mod headless {
             "discovery {discovery:?} below {empty:?}"
         );
         assert!(
-            close(left(send_card), content_left(&panel))
-                && close(width(send_card), content_width(&panel))
-                && top(send_card) > bottom(discovery),
-            "send card {send_card:?} below {discovery:?}"
-        );
-        assert!(
-            left(send) >= left(send_card) + 18.0
-                && right(send) <= right(send_card) - 18.0
-                && height(send) >= 84.0,
-            "send box {send:?} in {send_card:?}"
-        );
-        let history = panel.bounds("share-history");
-        assert!(
-            close(left(history), content_left(&panel))
-                && close(width(history), content_width(&panel))
-                && top(history) > bottom(send_card),
-            "history {history:?} below {send_card:?}"
+            panel.find("share-send").is_none() && panel.find("share-history").is_none(),
+            "the radar page should not show send-file or recent-transfer cards"
         );
     }
 
@@ -10344,7 +12004,8 @@ mod headless {
             "{login:?}"
         );
         panel.open_tab(Tab::Share);
-        assert!(panel.find("send-box").is_some());
+        assert!(panel.find("radar-card").is_some());
+        assert!(panel.find("send-box").is_none());
         assert_indicator_on(&mut panel, 1);
         for tab in [
             Tab::Overview,
@@ -10376,24 +12037,19 @@ mod headless {
     #[test]
     fn hover_tints_align_with_their_surfaces() {
         let mut panel = Panel::new(gpui::WindowAppearance::Light);
-        let send = panel.bounds("send-box");
-        // The send box shell has no border or padding, so its outline and
-        // both fade layers coincide with it exactly (they sat 1px inside while
-        // the shell carried the border, which read as a crooked double frame).
-        for layer in [
-            "send-box-outline",
-            "fade-send-box-hover",
-            "fade-send-box-drag",
-        ] {
+        panel.open_tab(Tab::Transfers);
+        let drop = panel.bounds("drop-zone");
+        for layer in ["fade-drop-zone-hover", "fade-drop-zone-drag"] {
             let box_ = panel.bounds(layer);
             assert!(
-                close(left(box_), left(send))
-                    && close(right(box_), right(send))
-                    && close(top(box_), top(send))
-                    && close(bottom(box_), bottom(send)),
-                "{layer} {box_:?} must coincide with the send box {send:?}"
+                close(left(box_), left(drop))
+                    && close(right(box_), right(drop))
+                    && close(top(box_), top(drop))
+                    && close(bottom(box_), bottom(drop)),
+                "{layer} {box_:?} must coincide with the drop zone {drop:?}"
             );
         }
+        panel.open_tab(Tab::Share);
         panel.with(|view, _| {
             view.peers = vec![peer("28DD5FF0", "Xiaomi 16", "192.168.1.2", true)];
             view.picked = vec![std::path::PathBuf::from("C:/tmp/a.jpg")];
@@ -10489,8 +12145,8 @@ mod headless {
         // icon rail, and a second click restores the expanded width.
         panel.click("nav-collapse");
         assert!(panel.read(|view| view.settings.sidebar_collapsed));
+        settle(&mut panel);
         assert_eq!(nav_width(&panel), 64.0);
-        panel.draw();
         let collapsed_icon = panel.bounds("nav-collapse-icon");
         assert!(
             close(left(collapsed_icon), 22.0),
@@ -10499,6 +12155,7 @@ mod headless {
         assert_fixed_frame(&mut panel);
         panel.click("nav-collapse");
         assert!(!panel.read(|view| view.settings.sidebar_collapsed));
+        settle(&mut panel);
         assert_eq!(nav_width(&panel), 275.0);
         assert_fixed_frame(&mut panel);
 
@@ -10568,8 +12225,10 @@ mod headless {
         panel.click("nav-collapse");
         assert!(Settings::load().sidebar_collapsed);
         assert_eq!(Settings::load().sidebar_width, width);
+        settle(&mut panel);
         panel.click("nav-collapse");
         assert!(!Settings::load().sidebar_collapsed);
+        settle(&mut panel);
         assert_fixed_frame(&mut panel);
     }
 
@@ -10597,10 +12256,8 @@ mod headless {
         assert_page_fills_card(&mut panel, Tab::Share);
     }
 
-    /// The send box is the one place files come from: there is no second
-    /// 选择文件 button in the header, a plain pointer pass lights nothing up,
-    /// an Explorer drag lights the box while it is over it and only then, the
-    /// drop reaches the handler, and a click opens the picker.
+    /// The transfers page drop zone is the single pick and drop target; the
+    /// device-radar page no longer renders the old send-file box.
     #[test]
     fn send_box_is_the_single_pick_and_drop_target() {
         let mut panel = Panel::new(gpui::WindowAppearance::Light);
@@ -10608,25 +12265,27 @@ mod headless {
             panel.find("pick-files").is_none(),
             "the header must not carry a second pick button"
         );
-        // The send box sits under the discovery card: scroll it into view.
-        panel.scroll_into_view("share-scroll", "send-box");
-        let page = panel.bounds(page_selector(Tab::Share));
-        let send = panel.bounds("send-box");
+        assert!(panel.find("send-box").is_none());
+        panel.open_tab(Tab::Transfers);
+        assert!(panel.find("send-box").is_none());
+        panel.scroll_into_view("transfers-scroll", "transfer-drop");
+        let page = panel.bounds(page_selector(Tab::Transfers));
+        let send = panel.bounds("transfer-drop");
         assert!(
             top(send) >= top(page) && bottom(send) <= bottom(page),
             "send box {send:?} inside {page:?}"
         );
-        // Hovering the box drives the fade to the accent dashed frame.
+        // Hovering the zone drives the fade to the accent dashed frame.
         panel
             .cx
             .simulate_mouse_move(send.center(), None, Modifiers::none());
         panel.draw();
         assert!(
-            panel.read(|view| view.hover_flag_by("send-box-hover").get()),
-            "hovering the box lights the accent dashed frame"
+            panel.read(|view| view.hover_flag_by("drop-zone-hover").get()),
+            "hovering the zone lights the accent dashed frame"
         );
         assert!(
-            !panel.read(|view| view.hover_flag_by("send-box-drag").get()),
+            !panel.read(|view| view.hover_flag_by("drop-zone-drag").get()),
             "a plain pointer pass is not a drag-over"
         );
         assert!(!panel.cx.read(|app| app.has_active_drag()));
@@ -10634,14 +12293,14 @@ mod headless {
         panel.cx.simulate_mouse_move(away, None, Modifiers::none());
         panel.draw();
         assert!(
-            !panel.read(|view| view.hover_flag_by("send-box-hover").get()),
-            "leaving the box fades the accent back out"
+            !panel.read(|view| view.hover_flag_by("drop-zone-hover").get()),
+            "leaving the zone fades the accent back out"
         );
         panel
             .cx
             .simulate_mouse_move(send.center(), None, Modifiers::none());
         panel.draw();
-        assert!(panel.read(|view| view.hover_flag_by("send-box-hover").get()));
+        assert!(panel.read(|view| view.hover_flag_by("drop-zone-hover").get()));
 
         // What the platform sends for an Explorer drag: enter, then positions.
         panel.cx.simulate_event(gpui::FileDropEvent::Entered {
@@ -10653,21 +12312,21 @@ mod headless {
         });
         panel.draw();
         assert!(
-            panel.read(|view| view.hover_flag_by("send-box-drag").get()),
-            "the drag is over the box"
+            panel.read(|view| view.hover_flag_by("drop-zone-drag").get()),
+            "the drag is over the zone"
         );
-        // Moving the drag off the box clears it again.
+        // Moving the drag off the zone clears it again.
         let elsewhere = panel.bounds("seg-1").center();
         panel.cx.simulate_event(gpui::FileDropEvent::Pending {
             position: elsewhere,
         });
         panel.draw();
-        assert!(!panel.read(|view| view.hover_flag_by("send-box-drag").get()));
+        assert!(!panel.read(|view| view.hover_flag_by("drop-zone-drag").get()));
         panel.cx.simulate_event(gpui::FileDropEvent::Pending {
             position: send.center(),
         });
         panel.draw();
-        assert!(panel.read(|view| view.hover_flag_by("send-box-drag").get()));
+        assert!(panel.read(|view| view.hover_flag_by("drop-zone-drag").get()));
 
         panel.cx.simulate_event(gpui::FileDropEvent::Submit {
             position: send.center(),
@@ -10677,7 +12336,7 @@ mod headless {
             !panel.cx.read(|app| app.has_active_drag()),
             "the drop ends the drag"
         );
-        assert!(!panel.read(|view| view.hover_flag_by("send-box-drag").get()));
+        assert!(!panel.read(|view| view.hover_flag_by("drop-zone-drag").get()));
         // The drop reached the handler (the test double carries no paths, so
         // it is reported as "nothing droppable").
         let last = panel.read(|view| view.log.last().map(|entry| entry.message.clone()));
@@ -10687,9 +12346,9 @@ mod headless {
             "{last:?}"
         );
 
-        // Clicking the box is the picker (disabled under the test seam, so it
+        // Clicking the zone is the picker (disabled under the test seam, so it
         // must simply be a no-op that leaves the frame intact).
-        panel.click("send-box");
+        panel.click("transfer-drop");
         assert_fixed_frame(&mut panel);
     }
     /// histories.
@@ -10710,8 +12369,13 @@ mod headless {
                 })
                 .collect();
         });
-        let page = panel.bounds(page_selector(Tab::Share));
-        let send = panel.bounds("send-box");
+        panel.open_tab(Tab::Transfers);
+        assert!(
+            panel.find("transfer-open-7").is_some(),
+            "transfer history renders on the transfers page"
+        );
+        let page = panel.bounds(page_selector(Tab::Transfers));
+        let send = panel.bounds("transfer-drop");
         assert!(
             height(send) > 84.0,
             "staged list keeps its height: {send:?}"
@@ -10720,8 +12384,8 @@ mod headless {
         let last = panel.bounds("transfer-open-7");
         assert!(close(height(last), 28.0), "{last:?}");
         assert!(top(last) > bottom(page), "{last:?} starts below {page:?}");
-        panel.scroll_into_view("share-scroll", "transfer-open-7");
-        let page = panel.bounds(page_selector(Tab::Share));
+        panel.scroll_into_view("transfers-scroll", "transfer-open-7");
+        let page = panel.bounds(page_selector(Tab::Transfers));
         let last = panel.bounds("transfer-open-7");
         assert!(
             top(last) >= top(page) && bottom(last) <= bottom(page),
@@ -11642,7 +13306,7 @@ mod headless {
                     name: "a.jpg".to_owned(),
                     size: "3.4 MB".to_owned(),
                     peer: Some("Xiaomi 16".to_owned()),
-                    path: None,
+                    path: Some(std::path::PathBuf::from("C:/tmp/a.jpg")),
                 },
             ];
             view.status = Status::Running(60562);
@@ -11688,9 +13352,16 @@ mod headless {
             "cards stack: {first:?} {second:?}"
         );
         assert_fixed_frame(&mut panel);
-        // Staged files turn the send box into a list taller than at rest.
-        let send = panel.bounds("send-box");
-        assert!(height(send) > 84.0, "{send:?}");
+        // The radar page no longer renders the send-file card; the transfers
+        // page keeps the drop target and staged-file summary.
+        assert!(panel.find("send-box").is_none());
+        panel.open_tab(Tab::Transfers);
+        assert!(panel.find("transfer-drop").is_some());
+        assert!(panel.find("transfers-clear-picked").is_some());
+        panel.scroll_into_view("transfers-scroll", "transfer-open-2");
+        assert!(panel.find("transfer-open-0").is_some());
+        assert!(panel.find("transfer-open-1").is_some());
+        assert!(panel.find("transfer-open-2").is_some());
     }
 
     #[test]
@@ -12097,6 +13768,173 @@ mod headless {
         }
     }
 
+    fn local_send_session(session_id: &str) -> mc_localsend::server::SessionSnapshot {
+        mc_localsend::server::SessionSnapshot {
+            session_id: session_id.to_owned(),
+            state: "done".to_owned(),
+            sender: mc_localsend::server::SenderSnapshot {
+                alias: "Galaxy S24".to_owned(),
+                version: "2.2".to_owned(),
+                device_model: Some("SM-S921".to_owned()),
+                device_type: "mobile".to_owned(),
+                fingerprint: "A1B2C3D4E5F6".to_owned(),
+                port: mc_localsend::protocol::DEFAULT_PORT,
+                protocol: "https".to_owned(),
+                download: false,
+                ip: "192.168.1.50".to_owned(),
+            },
+            files: vec![mc_localsend::server::FileSnapshot {
+                id: "f-1".to_owned(),
+                file_name: "photo.jpg".to_owned(),
+                size: 2048,
+                file_type: "image/jpeg".to_owned(),
+                state: "done".to_owned(),
+                received: 2048,
+                saved_path: Some("C:/tmp/photo.jpg".to_owned()),
+                saved_name: Some("photo.jpg".to_owned()),
+                error: None,
+            }],
+            total_size: 2048,
+            received_bytes: 2048,
+            created_at: 0,
+        }
+    }
+
+    fn local_send_completed() -> mc_localsend::sender::SendSnapshot {
+        mc_localsend::sender::SendSnapshot {
+            phase: "completed".to_owned(),
+            files: Vec::new(),
+            total_bytes: 2048,
+            sent_bytes: 2048,
+            error: None,
+            note: None,
+            pin_retry: false,
+        }
+    }
+
+    #[test]
+    fn localsend_file_notifications_follow_preferences_and_keep_history() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        panel.with(|view, cx| {
+            view.settings.localsend_auto_finish = true;
+            view.handle_localsend_event(LocalSendEvent::ReceiveDone(local_send_session("s-1")));
+            assert!(view.banner.is_none(), "Fluent toast replaces the in-panel banner");
+            let toast = view
+                .notification_toast_record()
+                .expect("custom receive notification");
+            assert_eq!(toast.category, NotificationCategory::FileReceive);
+            assert_eq!(toast.title, "已接收文件");
+            assert!(matches!(
+                toast.action,
+                Some(NotificationAction::RevealFiles { .. })
+            ));
+            assert!(
+                view.notification_history
+                    .items()
+                    .iter()
+                    .any(|item| item.id == "localsend-received-s-1"),
+                "receive completion is recorded in notification history"
+            );
+            assert!(
+                view.notification_toast.is_some(),
+                "localsend_auto_finish must not clear the receive toast"
+            );
+            view.dismiss_notification_toast(cx);
+
+            view.handle_localsend_event(LocalSendEvent::SendFinished {
+                task_id: "ls-1".to_owned(),
+                snapshot: local_send_completed(),
+                local_paths: vec![std::path::PathBuf::from("C:/tmp/photo.jpg")],
+            });
+            let sent = view
+                .notification_toast_record()
+                .expect("custom send notification");
+            assert_eq!(sent.category, NotificationCategory::FileSend);
+            assert_eq!(sent.title, "发送完成");
+            assert!(
+                view.notification_history
+                    .items()
+                    .iter()
+                    .any(|item| item.id == "localsend-sent-ls-1")
+            );
+            assert!(view.banner.is_none());
+            view.dismiss_notification_toast(cx);
+
+            // Off mode records history only, never opens a toast.
+            view.settings.notification_prefs.style = NotificationStyle::Off;
+            view.handle_localsend_event(LocalSendEvent::ReceiveDone(local_send_session("s-2")));
+            assert!(view.notification_toast.is_none());
+            assert!(view.banner.is_none());
+            assert!(
+                view.notification_history
+                    .items()
+                    .iter()
+                    .any(|item| item.id == "localsend-received-s-2")
+            );
+        });
+    }
+
+    #[test]
+    fn xiaomi_receive_notifications_coalesce_bursts_and_update_in_place() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        panel.with(|view, _| {
+            view.clock_origin = Instant::now() - Duration::from_secs(10);
+            for (name, bytes) in [("a.jpg", 1024_u64), ("b.jpg", 2048_u64)] {
+                view.service.push_event_for_test(ServiceEvent::FileReceived {
+                    path: std::path::PathBuf::from(format!("C:/tmp/{name}")),
+                    name: name.to_owned(),
+                    bytes,
+                });
+            }
+            assert!(view.poll());
+            assert!(view.receive_notification_batch.has_pending());
+            assert!(
+                view.notification_history.items().is_empty(),
+                "files wait for the quiet window before surfacing"
+            );
+
+            view.clock_origin = Instant::now() - Duration::from_millis(11500);
+            assert!(view.poll());
+            let records: Vec<_> = view
+                .notification_history
+                .items()
+                .iter()
+                .filter(|item| item.category == NotificationCategory::FileReceive)
+                .collect();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].id, "mcl-rx-1");
+            assert!(records[0].title.contains('2'), "{}", records[0].title);
+            assert_eq!(
+                view.notification_toast_record().map(|record| record.id),
+                Some("mcl-rx-1".to_owned())
+            );
+
+            // A later file inside the merge window replaces the same record.
+            view.clock_origin = Instant::now() - Duration::from_secs(14);
+            view.service.push_event_for_test(ServiceEvent::FileReceived {
+                path: std::path::PathBuf::from("C:/tmp/c.jpg"),
+                name: "c.jpg".to_owned(),
+                bytes: 3072,
+            });
+            assert!(view.poll());
+            view.clock_origin = Instant::now() - Duration::from_millis(15500);
+            assert!(view.poll());
+            let records: Vec<_> = view
+                .notification_history
+                .items()
+                .iter()
+                .filter(|item| item.category == NotificationCategory::FileReceive)
+                .collect();
+            assert_eq!(records.len(), 1, "batch updates replace in place");
+            assert_eq!(records[0].id, "mcl-rx-1");
+            assert!(records[0].title.contains('3'), "{}", records[0].title);
+            assert_eq!(
+                view.notification_toast_record().map(|record| record.title),
+                Some(records[0].title.clone())
+            );
+        });
+    }
+
     #[test]
     fn radar_shows_discovered_localsend_devices_and_filters_by_protocol() {
         let mut panel = Panel::new(gpui::WindowAppearance::Light);
@@ -12401,6 +14239,77 @@ mod headless {
     }
 
     #[test]
+    fn tray_snapshot_mirrors_main_radar_offline_and_castable_state() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        let mut stale = local_send_peer();
+        stale.device.info.alias = "Old Phone".to_owned();
+        stale.device.ip = "192.168.1.51".to_owned();
+        stale.device.info.fingerprint = "DEADBEEF0001".to_owned();
+        stale.seen_at = Instant::now() - crate::localsend::PEER_STALE_AFTER
+            - Duration::from_secs(5);
+        let stale_id = stale.id();
+        let mut computer = peer("COMP0001", "Windows PC", "192.168.1.4", true);
+        computer.device_type = Some(14);
+        panel.with(|view, _| {
+            view.peers = vec![
+                peer("PHONE001", "Xiaomi 16", "192.168.1.2", true),
+                computer,
+            ];
+            view.localsend.peers.push(local_send_peer());
+            view.localsend.peers.push(stale);
+            for did in ["PHONE001", "COMP0001"] {
+                view.service
+                    .push_event_for_test(ServiceEvent::PeerConnected {
+                        did: did.to_owned(),
+                        same_account: true,
+                        addr: "192.168.1.2:60565".to_owned(),
+                        device_type: Some(13),
+                    });
+            }
+            assert!(view.poll());
+            let snapshot = view.tray_snapshot();
+            let main_ids: Vec<String> = view
+                .all_radar_peers()
+                .iter()
+                .map(RadarPeer::id)
+                .collect();
+            let tray_ids: Vec<String> = snapshot
+                .devices
+                .iter()
+                .map(|device| device.id.clone())
+                .collect();
+            assert_eq!(tray_ids, main_ids);
+            let stale_device = snapshot
+                .devices
+                .iter()
+                .find(|device| device.id == stale_id)
+                .expect("stale LocalSend peer remains in the snapshot");
+            assert!(stale_device.offline);
+            let phone = snapshot
+                .connected
+                .iter()
+                .find(|device| device.id == "mi:PHONE001")
+                .expect("connected phone row");
+            assert!(phone.castable);
+            let pc = snapshot
+                .connected
+                .iter()
+                .find(|device| device.id == "mi:COMP0001")
+                .expect("connected computer row");
+            assert!(!pc.castable, "computers show the connected pill, not cast");
+        });
+        panel.with(|view, cx| {
+            view.tray_send_files_to(stale_id.clone(), cx);
+            assert!(view.pending_tray_target.is_none());
+            assert!(
+                view.refresh_feedback
+                    .as_deref()
+                    .is_some_and(|message| message.contains("离线"))
+            );
+        });
+    }
+
+    #[test]
     fn tray_connected_section_tracks_live_peers_and_never_localsend() {
         let mut panel = Panel::new(gpui::WindowAppearance::Dark);
         panel.with(|view, _| {
@@ -12420,16 +14329,22 @@ mod headless {
                 .push_event_for_test(ServiceEvent::PeerConnected {
                     did: "28DD5FF0".to_owned(),
                     same_account: true,
+                    addr: "192.168.1.2:60565".to_owned(),
+                    device_type: Some(14),
                 });
             view.service
                 .push_event_for_test(ServiceEvent::PeerConnected {
                     did: "28dd5ff0".to_owned(),
                     same_account: true,
+                    addr: "192.168.1.2:60565".to_owned(),
+                    device_type: Some(14),
                 });
             view.service
                 .push_event_for_test(ServiceEvent::PeerConnected {
                     did: "AA11BB22".to_owned(),
                     same_account: false,
+                    addr: "192.168.1.3:60565".to_owned(),
+                    device_type: Some(14),
                 });
             assert!(view.poll());
             let live = view.tray_snapshot();
@@ -12480,7 +14395,9 @@ mod headless {
             assert_eq!(
                 view.shelf_outcome(),
                 Some(crate::drop_shelf::ShelfOutcome::Done {
-                    summary: "已发送到 Galaxy S24".to_owned()
+                    summary: "已发送到 Galaxy S24".to_owned(),
+                    open_file: None,
+                    sent: true,
                 })
             );
             assert!(view.shelf_hide_at.is_some());
@@ -12506,6 +14423,189 @@ mod headless {
             assert!(!view.shelf_sending());
             assert!(view.shelf_files.is_empty());
             assert_eq!(view.shelf_phase(), crate::drop_shelf::ShelfPhase::Idle);
+        });
+    }
+
+    #[test]
+    fn shelf_completion_pauses_hide_while_hovered_and_restarts_five_seconds() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        panel.with(|view, cx| {
+            view.shelf_local_task = Some("ls-hover-1".to_owned());
+            assert!(view.shelf_local_finished("ls-hover-1", "completed", None, "Galaxy S24"));
+            let remaining = view
+                .shelf_hide_at
+                .expect("completion schedules auto-hide")
+                .saturating_duration_since(Instant::now());
+            assert!(
+                remaining > Duration::from_millis(4800) && remaining <= Duration::from_secs(5),
+                "completion auto-hide should be five seconds, got {remaining:?}"
+            );
+
+            view.set_shelf_hovered(true, cx);
+            assert!(view.shelf_hide_at.is_none(), "hover pauses the countdown");
+            view.set_shelf_hovered(false, cx);
+            let remaining = view
+                .shelf_hide_at
+                .expect("leaving hover restarts the countdown")
+                .saturating_duration_since(Instant::now());
+            assert!(
+                remaining > Duration::from_millis(4800) && remaining <= Duration::from_secs(5),
+                "leaving hover should wait five seconds, got {remaining:?}"
+            );
+
+            view.set_shelf_hovered(true, cx);
+            view.shelf_local_task = Some("ls-hover-2".to_owned());
+            assert!(view.shelf_local_finished("ls-hover-2", "completed", None, "Galaxy S24"));
+            assert!(
+                view.shelf_hide_at.is_none(),
+                "completion while hovered must not schedule a hidden timer"
+            );
+            view.set_shelf_hovered(false, cx);
+            assert!(view.shelf_hide_at.is_some());
+        });
+    }
+
+    #[test]
+    fn notifications_page_starts_with_sync_and_omits_local_center() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        panel.with(|view, _| {
+            view.settings.notification_prefs.style = NotificationStyle::Off;
+            view.record_local_notification(NotificationRecord {
+                id: "test-local-record".to_owned(),
+                category: NotificationCategory::System,
+                title: "测试通知".to_owned(),
+                subtitle: None,
+                body: "不应显示在本机通知列表".to_owned(),
+                time_label: "12:00".to_owned(),
+                success: true,
+                unread: true,
+                action: None,
+                approval: None,
+            });
+        });
+        panel.open_tab(Tab::Notifications);
+        assert!(panel.find("card-notif-sync").is_some());
+        assert!(
+            panel.find("notifications-mark-read").is_none(),
+            "local notification center controls are removed"
+        );
+        assert!(panel.find("card-notif-apps").is_some());
+    }
+
+    #[test]
+    fn favorite_remove_button_deletes_the_saved_device() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        panel.with(|view, _| {
+            view.settings.favorites.push(crate::settings::FavoriteDevice {
+                id: "AA11BB22".to_owned(),
+                protocol: "xiaomi".to_owned(),
+                alias: "Xiaomi 16".to_owned(),
+                ip: "192.168.1.9".to_owned(),
+                port: 60565,
+                added_ms: 1,
+            });
+        });
+        panel.open_tab(Tab::Share);
+        assert!(panel.find("favorite-star-0").is_some());
+        assert!(panel.find("favorite-remove-0").is_some());
+        panel.click("favorite-remove-0");
+        assert!(panel.read(|view| view.settings.favorites.is_empty()));
+    }
+
+    #[test]
+    fn shelf_receive_completion_offers_single_file_default_open() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        let mut single = local_send_session("s-recv-1");
+        single.files[0].saved_path = Some("C:/tmp/photo.jpg".to_owned());
+        let mut multiple = single.clone();
+        multiple.session_id = "s-recv-2".to_owned();
+        multiple
+            .files
+            .push(single.files[0].clone());
+        panel.with(|view, _| {
+            view.shelf_visible = true;
+            view.finish_localsend_receive_island(&single);
+            match view.shelf_outcome() {
+                Some(crate::drop_shelf::ShelfOutcome::Done { open_file, .. }) => {
+                    assert_eq!(
+                        open_file,
+                        Some(std::path::PathBuf::from("C:/tmp/photo.jpg"))
+                    );
+                }
+                other => panic!("expected Done outcome, got {other:?}"),
+            }
+            view.finish_localsend_receive_island(&multiple);
+            match view.shelf_outcome() {
+                Some(crate::drop_shelf::ShelfOutcome::Done { open_file, .. }) => {
+                    assert!(open_file.is_none(), "multi-file receive keeps folder action");
+                }
+                other => panic!("expected Done outcome, got {other:?}"),
+            }
+        });
+    }
+
+    #[test]
+    fn shelf_toggle_pause_tracks_active_xiaomi_send() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Light);
+        panel.with(|view, cx| {
+            view.shelf_task = Some(42);
+            view.shelf_paused = false;
+            view.shelf_toggle_pause(cx);
+            assert!(view.shelf_paused);
+            view.shelf_toggle_pause(cx);
+            assert!(!view.shelf_paused);
+        });
+    }
+
+    #[test]
+    fn xiaomi_receive_surfaces_the_shelf_and_aggregates_a_burst() {
+        let mut panel = Panel::new(gpui::WindowAppearance::Dark);
+        panel.with(|view, cx| {
+            view.service.push_event_for_test(ServiceEvent::FileReceived {
+                path: std::path::PathBuf::from("C:/tmp/received-a.jpg"),
+                name: "received-a.jpg".to_owned(),
+                bytes: 1024,
+            });
+            assert!(view.poll());
+            assert!(view.shelf_xiaomi_receive_pending);
+            assert_eq!(view.shelf_phase(), crate::drop_shelf::ShelfPhase::Done);
+            match view.shelf_outcome() {
+                Some(crate::drop_shelf::ShelfOutcome::Done {
+                    summary,
+                    open_file,
+                    sent,
+                }) => {
+                    assert!(summary.contains("received-a.jpg"));
+                    assert_eq!(
+                        open_file,
+                        Some(std::path::PathBuf::from("C:/tmp/received-a.jpg"))
+                    );
+                    assert!(!sent, "a received file is not an outbound send");
+                }
+                other => panic!("expected receive Done outcome, got {other:?}"),
+            }
+            assert!(view.tick_shelf(cx));
+            assert!(view.shelf_visible);
+            assert!(!view.shelf_xiaomi_receive_pending);
+
+            view.service.push_event_for_test(ServiceEvent::FileReceived {
+                path: std::path::PathBuf::from("C:/tmp/received-b.jpg"),
+                name: "received-b.jpg".to_owned(),
+                bytes: 2048,
+            });
+            assert!(view.poll());
+            match view.shelf_outcome() {
+                Some(crate::drop_shelf::ShelfOutcome::Done {
+                    summary,
+                    open_file,
+                    sent,
+                }) => {
+                    assert!(summary.contains("2 个文件"));
+                    assert!(open_file.is_none(), "multi-file receive keeps folder action");
+                    assert!(!sent);
+                }
+                other => panic!("expected aggregated receive outcome, got {other:?}"),
+            }
         });
     }
 
@@ -12658,7 +14758,7 @@ mod headless {
             assert!(view.poll());
             assert!(!view.shelf_sending());
             match view.shelf_outcome() {
-                Some(crate::drop_shelf::ShelfOutcome::Done { summary }) => {
+                Some(crate::drop_shelf::ShelfOutcome::Done { summary, .. }) => {
                     assert!(summary.contains("已发送"));
                     assert!(summary.contains("Xiaomi 16"));
                 }

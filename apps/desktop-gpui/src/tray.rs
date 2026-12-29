@@ -21,13 +21,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DispatchMessageW, EnumWindows, FindWindowW, GetClientRect, GetCursorPos, GetForegroundWindow,
     GetMessageW, GetWindowRect, GetWindowThreadProcessId, HICON, HWND_NOTOPMOST, HWND_TOPMOST,
-    IDI_APPLICATION, IsWindowVisible, KillTimer, LoadIconW, PostMessageW, RegisterClassW,
-    RegisterWindowMessageW, SetTimer,
-    SPI_GETCLIENTAREAANIMATION, SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_LBUTTONUP,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    IDI_APPLICATION, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LoadIconW, PostMessageW,
+    RegisterClassW, RegisterWindowMessageW, SPI_GETCLIENTAREAANIMATION, SPI_GETWORKAREA, SW_HIDE,
+    SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetTimer,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_APP, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -49,6 +48,18 @@ static MAIN_PID: OnceLock<u32> = OnceLock::new();
 /// Window handle of the panel, stored as an isize because HWND is !Send.
 static PANEL_HWND: AtomicIsize = AtomicIsize::new(0);
 
+/// Bind the main window once, before the tray thread starts, and install the
+/// direct-touch scroll handler on its client area.
+pub fn bind_panel(window: &gpui::Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if let Ok(handle) = HasWindowHandle::window_handle(window)
+        && let RawWindowHandle::Win32(raw) = handle.as_raw()
+    {
+        PANEL_HWND.store(raw.hwnd.get(), Ordering::SeqCst);
+        crate::touch::install_panel_touch_scroll(raw.hwnd.get());
+    }
+}
+
 /// Window title of the GPUI panel window.
 const PANEL_TITLE: &str = "MILocalConnect";
 /// Base message id for tray callback events.
@@ -63,6 +74,8 @@ const WM_HOTZONE_REFRESH: u32 = WM_APP + 4;
 const WM_SHELF_OP: u32 = WM_APP + 5;
 /// Cross-process request from a second launch to reveal the main window.
 const WM_OPEN_PANEL_REQUEST: u32 = WM_APP + 6;
+/// Tray-thread message running one raw notification-window operation.
+const WM_NOTIFICATION_OP: u32 = WM_APP + 7;
 /// Win32 power broadcast sent to top-level windows when the system suspends or wakes.
 const WM_POWERBROADCAST: u32 = 0x0218;
 /// System resumed from sleep/hibernation following user activity.
@@ -87,7 +100,7 @@ static TRAY_ICON_WARNED: AtomicBool = AtomicBool::new(false);
 pub(crate) enum TrayFlyoutKind {
     /// The original rich panel: radar, connected devices, clipboard and footer.
     Rich,
-    /// The compact two-action menu, shown at 60% of its original design size.
+    /// The compact two-action menu.
     Compact,
 }
 
@@ -331,14 +344,12 @@ pub const SHELF_TITLE: &str = "MILocalConnect 快传";
 pub const FLYOUT_W: f32 = 340.0;
 /// Large corner radius of the rich tray flyout in DIPs.
 pub const FLYOUT_RADIUS: f32 = 24.0;
-/// Scale of the compact right-click tray context menu relative to its original design.
-pub const FLYOUT_SCALE: f32 = 0.6;
-/// Compact two-action tray menu dimensions in DIPs.
-pub const COMPACT_FLYOUT_W: f32 = 236.0 * FLYOUT_SCALE;
-pub const COMPACT_FLYOUT_H: f32 = 236.0 * FLYOUT_SCALE;
-/// Corner radius of the compact tray menu, proportionally larger than the
-/// rich flyout because its surface is scaled down to 60%.
-pub const COMPACT_FLYOUT_RADIUS: f32 = 18.0;
+/// Compact tray menu dimensions in DIPs. Height is the exact content sum:
+/// 16 padding + 28 header + 1 divider + 3x38 items + 4x4 gaps = 175.
+pub const COMPACT_FLYOUT_W: f32 = 236.0;
+pub const COMPACT_FLYOUT_H: f32 = 175.0;
+/// Corner radius of the compact tray menu in DIPs.
+pub const COMPACT_FLYOUT_RADIUS: f32 = 12.0;
 
 /// Current taskbar bounds. For an auto-hidden taskbar this is still its docked
 /// strip, which is exactly what the flyout must stay clear of when Windows
@@ -576,6 +587,169 @@ pub fn is_shelf_window_visible() -> bool {
 #[must_use]
 pub fn is_panel_window_visible() -> bool {
     find_panel_hwnd().is_some_and(|hwnd| unsafe { IsWindowVisible(hwnd).as_bool() })
+}
+
+/// The floating notification window belonging to this process.
+fn own_notification_hwnd() -> Option<HWND> {
+    let title = to_wide(crate::notification_toast::WINDOW_TITLE);
+    let hwnd = unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) }.ok()?;
+    let mut pid = 0_u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    (pid == std::process::id() && !hwnd.0.is_null()).then_some(hwnd)
+}
+
+/// Reveal state of the notification window's DWM accent, mirroring the shelf.
+/// 0 = accent present/hidden, 1 = shown off-screen, 2 = accent cleared
+/// off-screen, 3 = accent cleared/hidden (ready), 4 = shown normally.
+static NOTIFICATION_REVEAL_STATE: AtomicU8 = AtomicU8::new(0);
+static NOTIFICATION_REVEAL_TICKS: AtomicU8 = AtomicU8::new(0);
+
+const NOTIFY_OP_SHOW_OFFSCREEN: usize = 1;
+const NOTIFY_OP_CLEAR_ACCENT: usize = 2;
+const NOTIFY_OP_HIDE: usize = 3;
+const NOTIFY_OP_SHOW_TOP: usize = 4;
+
+const NOTIFY_SHOW_TICKS: u8 = 2;
+const NOTIFY_CLEAR_TICKS: u8 = 4;
+
+/// Runs one raw notification-window operation on the tray thread (or inline
+/// when the tray host is unavailable, such as the screenshot pass).
+fn run_notification_op(op: usize) {
+    let Some(hwnd) = own_notification_hwnd() else {
+        return;
+    };
+    unsafe {
+        match op {
+            NOTIFY_OP_SHOW_OFFSCREEN => {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    -4000,
+                    -4000,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+            NOTIFY_OP_CLEAR_ACCENT => {
+                let _ = crate::appearance::clear_window_composition(hwnd);
+            }
+            NOTIFY_OP_HIDE => {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            NOTIFY_OP_SHOW_TOP => {
+                let Some((left, top, right, bottom)) = primary_work_area() else {
+                    return;
+                };
+                let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) as f32;
+                let scale = if dpi > 0.0 { dpi / 96.0 } else { 1.0 };
+                let margin = (12.0 * scale).round().max(0.0) as i32;
+                let width = ((crate::notification_toast::WINDOW_W * scale).round().max(1.0)
+                    as i32)
+                    .min((right - left - 2 * margin).max(1));
+                let height = ((crate::notification_toast::WINDOW_H * scale).round().max(1.0)
+                    as i32)
+                    .min((bottom - top - 2 * margin).max(1));
+                let x = (right - margin - width).max(left + margin);
+                let y = (bottom - margin - height).max(top + margin);
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    x,
+                    y,
+                    width,
+                    height,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+fn post_notification_op(op: usize) {
+    let raw = TRAY_HWND.load(Ordering::SeqCst);
+    if raw != 0 {
+        let hwnd = HWND(raw as *mut core::ffi::c_void);
+        unsafe {
+            if PostMessageW(Some(hwnd), WM_NOTIFICATION_OP, WPARAM(op), LPARAM(0)).is_ok() {
+                return;
+            }
+        }
+    }
+    run_notification_op(op);
+}
+
+/// Starts the one-time off-screen accent reset before any notification is shown.
+pub(crate) fn prewarm_notification_window() {
+    if NOTIFICATION_REVEAL_STATE.load(Ordering::SeqCst) != 0 {
+        return;
+    }
+    if own_notification_hwnd().is_none() {
+        return;
+    }
+    post_notification_op(NOTIFY_OP_SHOW_OFFSCREEN);
+    NOTIFICATION_REVEAL_TICKS.store(0, Ordering::SeqCst);
+    NOTIFICATION_REVEAL_STATE.store(1, Ordering::SeqCst);
+}
+
+/// Advances the notification window accent reset by one poll tick.
+pub(crate) fn tick_notification_reveal() {
+    let state = NOTIFICATION_REVEAL_STATE.load(Ordering::SeqCst);
+    if !matches!(state, 1..=2) {
+        return;
+    }
+    let ticks = NOTIFICATION_REVEAL_TICKS.fetch_add(1, Ordering::SeqCst) + 1;
+    match state {
+        1 if ticks >= NOTIFY_SHOW_TICKS => {
+            post_notification_op(NOTIFY_OP_CLEAR_ACCENT);
+            NOTIFICATION_REVEAL_TICKS.store(0, Ordering::SeqCst);
+            NOTIFICATION_REVEAL_STATE.store(2, Ordering::SeqCst);
+        }
+        2 if ticks >= NOTIFY_CLEAR_TICKS => {
+            post_notification_op(NOTIFY_OP_HIDE);
+            NOTIFICATION_REVEAL_TICKS.store(0, Ordering::SeqCst);
+            NOTIFICATION_REVEAL_STATE.store(3, Ordering::SeqCst);
+        }
+        _ => {}
+    }
+}
+
+/// Shows the floating Fluent notification at the bottom-right of the primary
+/// work area without taking focus. Returns whether it is ready and shown.
+pub(crate) fn show_notification_window() -> bool {
+    if own_notification_hwnd().is_none() {
+        return false;
+    }
+    match NOTIFICATION_REVEAL_STATE.load(Ordering::SeqCst) {
+        4 => {
+            post_notification_op(NOTIFY_OP_SHOW_TOP);
+            true
+        }
+        3 => {
+            post_notification_op(NOTIFY_OP_SHOW_TOP);
+            NOTIFICATION_REVEAL_STATE.store(4, Ordering::SeqCst);
+            true
+        }
+        0 => {
+            prewarm_notification_window();
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Hides the floating notification window.
+pub(crate) fn hide_notification_window() {
+    if let Some(hwnd) = own_notification_hwnd() {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        if NOTIFICATION_REVEAL_STATE.load(Ordering::SeqCst) == 4 {
+            NOTIFICATION_REVEAL_STATE.store(3, Ordering::SeqCst);
+        }
+    }
 }
 
 /// Pure placement for the quick-send shelf inside one monitor work area.
@@ -1445,6 +1619,10 @@ unsafe extern "system" fn tray_wndproc(
         run_shelf_op(wparam.0);
         return LRESULT(0);
     }
+    if msg == WM_NOTIFICATION_OP {
+        run_notification_op(wparam.0);
+        return LRESULT(0);
+    }
     if msg == WM_OPEN_PANEL_REQUEST {
         SHOW_REQUESTED.store(true, Ordering::SeqCst);
         return LRESULT(0);
@@ -1863,9 +2041,9 @@ pub fn shelf_origin_dips(placement: crate::settings::DropShelfPlacement) -> Opti
     }
 }
 
-/// Positions the full workspace in the work area and resets it to design size at the
-/// window DPI — undoing any Aero Snap maximize or manual resize that
-/// happened while dragging the titlebar.
+/// Positions the full workspace in the work area while keeping the current
+/// window size, so manual resizing and maximizing are preserved between tray
+/// shows. The window is clamped to the work area when it would hang off-screen.
 ///
 /// The tray click point is ignored because the workspace is no longer a flyout.
 pub fn position_panel_near(cursor: Option<(i32, i32)>) {
@@ -1873,6 +2051,9 @@ pub fn position_panel_near(cursor: Option<(i32, i32)>) {
         return;
     };
     unsafe {
+        if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return;
+        }
         let mut area = RECT::default();
         let ok = SystemParametersInfoW(
             SPI_GETWORKAREA,
@@ -1884,28 +2065,23 @@ pub fn position_panel_near(cursor: Option<(i32, i32)>) {
             eprintln!("[pos] SystemParametersInfoW failed");
             return;
         }
+        let mut outer = RECT::default();
+        if GetWindowRect(hwnd, &mut outer).is_err() {
+            return;
+        }
         let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) as f32;
         let scale = if dpi > 0.0 { dpi / 96.0 } else { 1.0 };
-        let width = (crate::ui::PANEL_W * scale) as i32;
-        let height = (crate::ui::PANEL_H * scale) as i32;
+        let margin = ((8.0 * scale).round() as i32).max(1);
+        let max_width = (area.right - area.left - 2 * margin).max(1);
+        let max_height = (area.bottom - area.top - 2 * margin).max(1);
+        let width = (outer.right - outer.left).clamp(1, max_width);
+        let height = (outer.bottom - outer.top).clamp(1, max_height);
 
         let _ = cursor;
-        let mut x = area.left + ((area.right - area.left - width) / 2).max(8);
-        let mut y = area.top + ((area.bottom - area.top - height) / 2).max(8);
-
-        // Clamp inside the work area so the panel never hangs off-screen.
-        if x < area.left + 8 {
-            x = area.left + 8;
-        }
-        if x + width > area.right - 8 {
-            x = area.right - width - 8;
-        }
-        if y < area.top + 8 {
-            y = area.top + 8;
-        }
-        if y + height > area.bottom - 8 {
-            y = area.bottom - height - 8;
-        }
+        let x = (area.left + (area.right - area.left - width) / 2)
+            .clamp(area.left + margin, area.right - width - margin);
+        let y = (area.top + (area.bottom - area.top - height) / 2)
+            .clamp(area.top + margin, area.bottom - height - margin);
         eprintln!("[pos] workspace -> {},{} {}x{}", x, y, width, height);
         let moved = SetWindowPos(
             hwnd,
@@ -1945,6 +2121,17 @@ pub fn pick_files(title: &str) -> Option<Vec<std::path::PathBuf>> {
 #[must_use]
 pub fn pick_folders(title: &str) -> Option<Vec<std::path::PathBuf>> {
     rfd::FileDialog::new().set_title(title).pick_folders()
+}
+
+/// Opens the native single-file picker for a WAV notification tone.
+///
+/// Same threading rule as [`pick_folder`]: call it off the gpui main thread.
+#[must_use]
+pub fn pick_sound_file(title: &str) -> Option<std::path::PathBuf> {
+    rfd::FileDialog::new()
+        .set_title(title)
+        .add_filter("WAV 音频", &["wav"])
+        .pick_file()
 }
 
 /// Opens Windows Explorer with `path` selected, falling back to opening `fallback_dir`

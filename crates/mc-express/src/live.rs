@@ -10,7 +10,7 @@
 //! `TlvStreamlet` chunks (plus the EOF marker), and streams them across one
 //! or more TCP connections.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mc_proto::express_frame::encode_streamlet_payload;
 use ring::digest::{Context, SHA256};
@@ -64,9 +64,22 @@ pub enum LiveError {
     State(&'static str),
 }
 
-/// Completion or failure notification for one received Express stream.
+/// Progress, completion, or failure notification for one Express stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamEvent {
+    /// Periodic transfer progress snapshot for an active incoming file stream.
+    Progress {
+        /// Express stream identifier from `StreamSnd`.
+        stream_id: i32,
+        /// Sanitized basename of the file being received.
+        filename: String,
+        /// Bytes written to the temporary file so far.
+        received_bytes: u64,
+        /// Expected total file size in bytes (`0` if unknown).
+        total_bytes: u64,
+        /// Instantaneous/windowed receive rate in bytes per second.
+        bytes_per_sec: u64,
+    },
     /// All bytes arrived contiguously, verified, and published to `path`.
     Completed {
         /// Express stream identifier from `StreamSnd`.
@@ -102,12 +115,80 @@ struct OwnedStreamlet {
     bytes: Vec<u8>,
 }
 
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(180);
+const RATE_WINDOW: Duration = Duration::from_millis(1500);
+const MIN_RATE_SAMPLE_WINDOW: Duration = Duration::from_millis(250);
+
+/// Sliding-window transfer rate meter with light EWMA smoothing.
+///
+/// Express transfers multiplex up to 8 TCP connections carrying 2 MiB encrypted
+/// records, so raw 180 ms deltas spike to ~2× the real link speed whenever
+/// several connections finish decrypting a chunk in the same tick. Measuring
+/// over a ~1.5 s sliding window (while still emitting progress every 180 ms)
+/// keeps the displayed speed accurate and steady.
+struct RateMeter {
+    samples: VecDeque<(Instant, u64)>,
+    smoothed_bps: Option<u64>,
+}
+
+impl RateMeter {
+    fn new(started_at: Instant, initial_bytes: u64) -> Self {
+        let mut samples = VecDeque::with_capacity(16);
+        samples.push_back((started_at, initial_bytes));
+        Self {
+            samples,
+            smoothed_bps: None,
+        }
+    }
+
+    fn reset_baseline(&mut self, now: Instant, bytes: u64) {
+        self.samples.clear();
+        self.samples.push_back((now, bytes));
+        self.smoothed_bps = None;
+    }
+
+    fn record(&mut self, now: Instant, cumulative_bytes: u64) -> u64 {
+        self.samples.push_back((now, cumulative_bytes));
+        while self.samples.len() >= 2
+            && self
+                .samples
+                .get(1)
+                .is_some_and(|(ts, _)| now.saturating_duration_since(*ts) >= RATE_WINDOW)
+        {
+            self.samples.pop_front();
+        }
+        let Some(&(oldest_at, oldest_bytes)) = self.samples.front() else {
+            return 0;
+        };
+        let elapsed = now.saturating_duration_since(oldest_at);
+        if elapsed < MIN_RATE_SAMPLE_WINDOW {
+            return self.smoothed_bps.unwrap_or(0);
+        }
+        let delta = cumulative_bytes.saturating_sub(oldest_bytes);
+        let window_bps = compute_rate_bytes_per_sec(delta, elapsed);
+        let smoothed = match self.smoothed_bps {
+            Some(prev) => {
+                // 35% new window rate + 65% previous smoothed value.
+                let blended = (u128::from(window_bps) * 35 + u128::from(prev) * 65) / 100;
+                u64::try_from(blended).unwrap_or(window_bps)
+            }
+            None => window_bps,
+        };
+        self.smoothed_bps = Some(smoothed);
+        smoothed
+    }
+}
+
 struct ActiveStream {
     temp_path: PathBuf,
     file: File,
     ranges: Ranges,
     filename: String,
     inbox_dir: PathBuf,
+    expected_bytes: u64,
+    received_bytes: u64,
+    rate_meter: RateMeter,
+    last_progress_at: Option<Instant>,
 }
 
 impl ActiveStream {
@@ -151,6 +232,7 @@ impl ServerState {
         &mut self,
         stream_id: i32,
         filename: &str,
+        expected_bytes: u64,
         inbox_dir: &Path,
     ) -> Result<(), LiveError> {
         if self.streams.contains_key(&stream_id) {
@@ -164,12 +246,25 @@ impl ServerState {
             ranges: Ranges::default(),
             filename: sanitize_filename(filename),
             inbox_dir: inbox_dir.to_path_buf(),
+            expected_bytes,
+            received_bytes: 0,
+            rate_meter: RateMeter::new(Instant::now(), 0),
+            last_progress_at: None,
         };
         self.streams.insert(stream_id, active);
 
         if let Some(buffered) = self.pending.remove(&stream_id) {
             for item in buffered {
                 self.apply_streamlet(stream_id, item.offset, item.status, &item.bytes);
+            }
+            // Pre-buffered chunks arrived before `start_receive`; anchor the
+            // rate meter after draining them so the initial tick never divides
+            // megabytes of queued data by ~1 ms.
+            if let Some(active) = self.streams.get_mut(&stream_id) {
+                active
+                    .rate_meter
+                    .reset_baseline(Instant::now(), active.received_bytes);
+                active.last_progress_at = None;
             }
         }
         Ok(())
@@ -219,26 +314,44 @@ impl ServerState {
             });
             return;
         }
+        active.received_bytes = active.received_bytes.saturating_add(bytes.len() as u64);
 
-        if active.ranges.is_complete()
-            && let Some(finished) = self.streams.remove(&stream_id)
-        {
-            match publish_stream(finished) {
-                Ok((path, bytes, sha256)) => {
-                    let _ = self.events_tx.send(StreamEvent::Completed {
-                        stream_id,
-                        path,
-                        bytes,
-                        sha256,
-                    });
-                }
-                Err(error) => {
-                    let _ = self.events_tx.send(StreamEvent::Failed {
-                        stream_id,
-                        error: error.to_string(),
-                    });
+        if active.ranges.is_complete() {
+            if let Some(finished) = self.streams.remove(&stream_id) {
+                match publish_stream(finished) {
+                    Ok((path, bytes, sha256)) => {
+                        let _ = self.events_tx.send(StreamEvent::Completed {
+                            stream_id,
+                            path,
+                            bytes,
+                            sha256,
+                        });
+                    }
+                    Err(error) => {
+                        let _ = self.events_tx.send(StreamEvent::Failed {
+                            stream_id,
+                            error: error.to_string(),
+                        });
+                    }
                 }
             }
+            return;
+        }
+
+        let now = Instant::now();
+        let should_emit = active
+            .last_progress_at
+            .is_none_or(|prev| now.duration_since(prev) >= PROGRESS_EMIT_INTERVAL);
+        if should_emit && active.received_bytes > 0 {
+            let bytes_per_sec = active.rate_meter.record(now, active.received_bytes);
+            active.last_progress_at = Some(now);
+            let _ = self.events_tx.send(StreamEvent::Progress {
+                stream_id,
+                filename: active.filename.clone(),
+                received_bytes: active.received_bytes,
+                total_bytes: active.expected_bytes,
+                bytes_per_sec,
+            });
         }
     }
 
@@ -317,11 +430,21 @@ impl ExpressDataServer {
 
     /// Registers an incoming stream announced by `TlvStreamSnd`.
     pub fn start_receive(&self, stream_id: i32, filename: &str) -> Result<(), LiveError> {
+        self.start_receive_with_size(stream_id, filename, 0)
+    }
+
+    /// Registers an incoming stream with its announced total byte length for progress reporting.
+    pub fn start_receive_with_size(
+        &self,
+        stream_id: i32,
+        filename: &str,
+        expected_bytes: u64,
+    ) -> Result<(), LiveError> {
         let mut guard = self
             .state
             .lock()
             .map_err(|_| LiveError::State("server state lock poisoned"))?;
-        guard.register_stream(stream_id, filename, &self.inbox_dir)
+        guard.register_stream(stream_id, filename, expected_bytes, &self.inbox_dir)
     }
 
     /// Cancels an in-progress inbound stream and removes its temporary file.
@@ -633,9 +756,23 @@ impl ExpressDataClient {
         reader: &mut impl Read,
         chunk_size: usize,
     ) -> Result<u64, LiveError> {
+        self.send_stream_with_progress(stream_id, reader, chunk_size, |_, _| {})
+    }
+
+    /// Streams `reader` as encrypted `TlvStreamlet` records while periodically
+    /// reporting `(sent_bytes, bytes_per_sec)` to `on_progress`.
+    pub fn send_stream_with_progress(
+        &mut self,
+        stream_id: i32,
+        reader: &mut impl Read,
+        chunk_size: usize,
+        mut on_progress: impl FnMut(u64, u64),
+    ) -> Result<u64, LiveError> {
         let chunk_len = chunk_size.clamp(1024, MAX_CHUNK_SIZE);
         let mut buffer = vec![0_u8; chunk_len];
         let mut offset: u64 = 0;
+        let mut rate_meter = RateMeter::new(Instant::now(), 0);
+        let mut last_progress_at: Option<Instant> = None;
 
         loop {
             let read = read_full_chunk(reader, &mut buffer)?;
@@ -651,6 +788,15 @@ impl ExpressDataClient {
             offset = offset
                 .checked_add(read as u64)
                 .ok_or(LiveError::State("stream size overflow"))?;
+
+            let now = Instant::now();
+            if last_progress_at
+                .is_none_or(|prev| now.duration_since(prev) >= PROGRESS_EMIT_INTERVAL)
+            {
+                let rate = rate_meter.record(now, offset);
+                last_progress_at = Some(now);
+                on_progress(offset, rate);
+            }
         }
 
         let signed_end =
@@ -685,6 +831,12 @@ impl ExpressDataClient {
         self.streams[index].write_all(record)?;
         Ok(())
     }
+}
+
+fn compute_rate_bytes_per_sec(delta_bytes: u64, elapsed: Duration) -> u64 {
+    let millis = elapsed.as_millis().max(1);
+    let rate = (u128::from(delta_bytes) * 1000) / millis;
+    u64::try_from(rate).unwrap_or(u64::MAX)
 }
 
 fn read_full_chunk(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
@@ -859,6 +1011,13 @@ mod tests {
 
         let mut client = ExpressDataClient::connect(addr, &key, 4).unwrap();
 
+        let recv_terminal = |srv: &ExpressDataServer| loop {
+            match srv.recv_event_timeout(Duration::from_secs(5)).unwrap() {
+                StreamEvent::Progress { .. } => {}
+                other => return other,
+            }
+        };
+
         // First transfer
         server.start_receive(1, "report.bin").unwrap();
         let sent = client
@@ -866,7 +1025,7 @@ mod tests {
             .unwrap();
         assert_eq!(sent, payload.len() as u64);
 
-        let event1 = server.recv_event_timeout(Duration::from_secs(5)).unwrap();
+        let event1 = recv_terminal(&server);
         match event1 {
             StreamEvent::Completed {
                 stream_id,
@@ -881,6 +1040,7 @@ mod tests {
                 assert_eq!(fs::read(&path).unwrap(), payload);
             }
             StreamEvent::Failed { error, .. } => panic!("unexpected failure: {error}"),
+            StreamEvent::Progress { .. } => unreachable!(),
         }
 
         // Second transfer with identical filename must not overwrite the first.
@@ -890,7 +1050,7 @@ mod tests {
             .unwrap();
         assert_eq!(sent2, payload.len() as u64);
 
-        let event2 = server.recv_event_timeout(Duration::from_secs(5)).unwrap();
+        let event2 = recv_terminal(&server);
         match event2 {
             StreamEvent::Completed {
                 stream_id,
@@ -904,12 +1064,13 @@ mod tests {
                 assert_eq!(sha256, expected_sha);
             }
             StreamEvent::Failed { error, .. } => panic!("unexpected failure: {error}"),
+            StreamEvent::Progress { .. } => unreachable!(),
         }
 
         // Empty (0-byte) file transfer
         server.start_receive(3, "empty.txt").unwrap();
         assert_eq!(client.send_stream(3, &mut &[][..], 4096).unwrap(), 0);
-        let event3 = server.recv_event_timeout(Duration::from_secs(5)).unwrap();
+        let event3 = recv_terminal(&server);
         assert!(matches!(
             event3,
             StreamEvent::Completed {
@@ -1019,5 +1180,50 @@ mod tests {
             started.elapsed()
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rate_meter_smooths_bursty_parallel_chunks_without_2x_spikes() {
+        let base = Instant::now();
+        let mut meter = RateMeter::new(base, 0);
+        // Simulate 20 MB/s steady average delivered as bursty 2 MiB chunks
+        // across 8 parallel TCP connections: alternating quiet ticks (0 B) and
+        // burst ticks (7.2 MB in 180 ms -> 40 MB/s raw instantaneous rate).
+        let mut total: u64 = 0;
+        let mut max_after_warmup: u64 = 0;
+        let mut min_after_warmup: u64 = u64::MAX;
+        for tick in 1..=30_u64 {
+            let now = base + Duration::from_millis(tick * 180);
+            if tick % 2 == 0 {
+                total += 7_200_000;
+            }
+            let rate = meter.record(now, total);
+            if tick >= 10 {
+                max_after_warmup = max_after_warmup.max(rate);
+                min_after_warmup = min_after_warmup.min(rate);
+            }
+        }
+        assert!(
+            max_after_warmup <= 23_500_000 && min_after_warmup >= 17_000_000,
+            "expected smoothed rate near 20 MB/s, got range {min_after_warmup}..={max_after_warmup}"
+        );
+    }
+
+    #[test]
+    fn rate_meter_suppresses_sub_250ms_and_prebuffered_spikes() {
+        let base = Instant::now();
+        let mut meter = RateMeter::new(base, 0);
+        // Pre-buffered pending bytes reset the baseline instead of dividing by ~1ms.
+        meter.reset_baseline(base, 6 * 1024 * 1024);
+        assert_eq!(
+            meter.record(base + Duration::from_millis(100), 8 * 1024 * 1024),
+            0
+        );
+        let after_half_sec = meter.record(base + Duration::from_millis(500), 16 * 1024 * 1024);
+        // 10 MiB over 500 ms == 20 MiB/s (~20_971_520 B/s), NOT 16 MiB / 0.5s.
+        assert!(
+            (20_000_000..=22_000_000).contains(&after_half_sec),
+            "unexpected rate after baseline reset: {after_half_sec}"
+        );
     }
 }

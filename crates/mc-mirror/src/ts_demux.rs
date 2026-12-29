@@ -1,11 +1,16 @@
 //! RTP + MPEG-2 Transport Stream (`MP2T`) demuxer for WFD video and audio.
 
+use std::time::{Duration, Instant};
+
 use crate::audio::{AdtsStream, AudioAccessUnit, AudioStreamFormat, decode_wfd_pcm};
 
 const TS_PACKET_SIZE: usize = 188;
 const TS_SYNC_BYTE: u8 = 0x47;
 const STREAM_TYPE_H264: u8 = 0x1B;
 const STREAM_TYPE_HEVC: u8 = 0x24;
+const RTP_REORDER_CAPACITY: usize = 32;
+const RTP_REORDER_MAX_HOLD: Duration = Duration::from_millis(10);
+const RTP_REORDER_RESET_JUMP: i16 = 1024;
 
 /// Video elementary stream codec identified in the MPEG-2 PMT.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +75,184 @@ pub fn parse_rtp_packet(packet: &[u8]) -> Option<RtpPacket<'_>> {
         timestamp: u32::from_be_bytes([packet[4], packet[5], packet[6], packet[7]]),
         payload: &packet[offset..end],
     })
+}
+
+/// Counters recorded by [`RtpReorderBuffer`] over a diagnostic window.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RtpReorderStats {
+    /// Total valid RTP packets pushed.
+    pub packets: u64,
+    /// Out-of-order packets successfully restored in sequence before expiry.
+    pub reordered: u64,
+    /// Duplicate or late packets ignored.
+    pub duplicates: u64,
+    /// Gap release events caused by hold-time expiry or buffer capacity overflow.
+    pub expired: u64,
+    /// Total missing RTP sequence numbers skipped across gap releases.
+    pub lost_packets: u64,
+    /// Largest single sequence jump skipped during the window.
+    pub max_jump: u16,
+}
+
+/// Small low-latency RTP sequence reorder buffer for UDP WFD streams.
+///
+/// Wi-Fi frequently delivers a pair of packets out of order. Passing them
+/// straight to [`TsDemuxer`] triggers a continuity gap, discards the current
+/// frame, and requests a full IDR keyframe burst — creating a self-reinforcing
+/// stutter loop. In-order packets bypass the buffer with zero added latency;
+/// out-of-order packets wait up to 10 ms (or 32 packets) before releasing.
+#[derive(Debug, Default)]
+pub struct RtpReorderBuffer {
+    next_seq: Option<u16>,
+    pending: Vec<(u16, Instant, Vec<u8>)>,
+    stats: RtpReorderStats,
+}
+
+impl RtpReorderBuffer {
+    /// Creates an empty reorder buffer.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            next_seq: None,
+            pending: Vec::new(),
+            stats: RtpReorderStats {
+                packets: 0,
+                reordered: 0,
+                duplicates: 0,
+                expired: 0,
+                lost_packets: 0,
+                max_jump: 0,
+            },
+        }
+    }
+
+    /// Returns whether any out-of-order packets are currently buffered.
+    #[must_use]
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// Returns and resets accumulated reorder statistics.
+    pub fn take_stats(&mut self) -> RtpReorderStats {
+        std::mem::take(&mut self.stats)
+    }
+
+    #[allow(clippy::cast_possible_wrap)]
+    fn seq_delta(seq: u16, expected: u16) -> i16 {
+        seq.wrapping_sub(expected) as i16
+    }
+
+    fn earliest_index(&self, expected: u16) -> Option<usize> {
+        self.pending
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (seq, _, _))| Self::seq_delta(*seq, expected))
+            .map(|(idx, _)| idx)
+    }
+
+    fn drain_contiguous(&mut self, out: &mut Vec<Vec<u8>>) {
+        while let Some(expected) = self.next_seq {
+            let Some(pos) = self.pending.iter().position(|(seq, _, _)| *seq == expected) else {
+                break;
+            };
+            let (_, _, data) = self.pending.swap_remove(pos);
+            self.next_seq = Some(expected.wrapping_add(1));
+            self.stats.reordered += 1;
+            out.push(data);
+        }
+    }
+
+    /// Inserts a received UDP packet and returns packets ready in sequence order.
+    pub fn push(&mut self, packet: &[u8], now: Instant) -> Vec<Vec<u8>> {
+        let Some(rtp) = parse_rtp_packet(packet) else {
+            return vec![packet.to_vec()];
+        };
+        self.stats.packets += 1;
+        let seq = rtp.sequence;
+        let Some(expected) = self.next_seq else {
+            self.next_seq = Some(seq.wrapping_add(1));
+            return vec![packet.to_vec()];
+        };
+
+        let delta = Self::seq_delta(seq, expected);
+        let mut out = Vec::new();
+        if delta == 0 {
+            self.next_seq = Some(seq.wrapping_add(1));
+            out.push(packet.to_vec());
+            self.drain_contiguous(&mut out);
+            return out;
+        }
+        if delta < 0 {
+            if delta < -RTP_REORDER_RESET_JUMP {
+                // Stream restarted or sequence jumped far backwards.
+                self.pending.clear();
+                self.next_seq = Some(seq.wrapping_add(1));
+                out.push(packet.to_vec());
+            } else {
+                self.stats.duplicates += 1;
+            }
+            return out;
+        }
+        if delta > RTP_REORDER_RESET_JUMP {
+            // Large forward jump: flush pending packets in order and resync.
+            self.pending
+                .sort_by_key(|(s, _, _)| Self::seq_delta(*s, expected));
+            for (_, _, data) in self.pending.drain(..) {
+                out.push(data);
+            }
+            self.next_seq = Some(seq.wrapping_add(1));
+            out.push(packet.to_vec());
+            return out;
+        }
+        if self.pending.iter().any(|(s, _, _)| *s == seq) {
+            self.stats.duplicates += 1;
+            return out;
+        }
+        self.pending.push((seq, now, packet.to_vec()));
+        while self.pending.len() > RTP_REORDER_CAPACITY {
+            let Some(cur_expected) = self.next_seq else {
+                break;
+            };
+            let Some(idx) = self.earliest_index(cur_expected) else {
+                break;
+            };
+            let (s, _, data) = self.pending.swap_remove(idx);
+            let gap = s.wrapping_sub(cur_expected);
+            if gap > 0 {
+                self.stats.expired += 1;
+                self.stats.lost_packets += u64::from(gap);
+                self.stats.max_jump = self.stats.max_jump.max(gap);
+            }
+            self.next_seq = Some(s.wrapping_add(1));
+            out.push(data);
+            self.drain_contiguous(&mut out);
+        }
+        out
+    }
+
+    /// Releases buffered packets whose missing predecessor has exceeded the hold deadline.
+    pub fn drain_expired(&mut self, now: Instant) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        while let Some(expected) = self.next_seq {
+            let Some(idx) = self.earliest_index(expected) else {
+                break;
+            };
+            if now.saturating_duration_since(self.pending[idx].1) < RTP_REORDER_MAX_HOLD {
+                break;
+            }
+            let (seq, _, data) = self.pending.swap_remove(idx);
+            let gap = seq.wrapping_sub(expected);
+            if gap > 0 {
+                self.stats.expired += 1;
+                self.stats.lost_packets += u64::from(gap);
+                self.stats.max_jump = self.stats.max_jump.max(gap);
+            }
+            self.next_seq = Some(seq.wrapping_add(1));
+            out.push(data);
+            self.drain_contiguous(&mut out);
+        }
+        out
+    }
 }
 
 /// One decoded elementary video access unit in Annex-B byte-stream format.
@@ -159,6 +342,15 @@ impl AudioTrack {
     }
 }
 
+/// Continuity counters recorded by [`TsDemuxer`] over a diagnostic window.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TsDemuxStats {
+    /// Unexpected video continuity-counter jumps (dropped/corrupted packets).
+    pub video_cc_gaps: u64,
+    /// Legal MPEG-TS adaptation-field `discontinuity_indicator` packets seen.
+    pub video_discontinuities: u64,
+}
+
 /// Stateful MPEG-2 TS demuxer (`PAT` -> `PMT` -> video and audio `PES`).
 #[derive(Debug, Default)]
 pub struct TsDemuxer {
@@ -170,6 +362,7 @@ pub struct TsDemuxer {
     video_gap: bool,
     pes_buf: Vec<u8>,
     audio: Option<AudioTrack>,
+    stats: TsDemuxStats,
 }
 
 impl TsDemuxer {
@@ -226,6 +419,11 @@ impl TsDemuxer {
         std::mem::take(&mut self.video_gap)
     }
 
+    /// Returns and resets accumulated MPEG-TS demuxer statistics.
+    pub fn take_stats(&mut self) -> TsDemuxStats {
+        std::mem::take(&mut self.stats)
+    }
+
     /// Flushes any trailing buffered PES frame (for example, at stream EOF).
     #[must_use]
     pub fn flush(&mut self) -> Option<VideoAccessUnit> {
@@ -244,9 +442,15 @@ impl TsDemuxer {
         let pid = (u16::from(pkt[1] & 0x1f) << 8) | u16::from(pkt[2]);
         let afc = (pkt[3] >> 4) & 0x03;
 
+        let mut discontinuity = false;
         let mut offset = 4_usize;
         if afc == 2 || afc == 3 {
             let adap_len = usize::from(*pkt.get(offset)?);
+            if adap_len >= 1
+                && let Some(&flags) = pkt.get(offset + 1)
+            {
+                discontinuity = (flags & 0x80) != 0;
+            }
             offset = offset.checked_add(1 + adap_len)?;
         }
         if afc == 0 || afc == 2 || offset >= pkt.len() {
@@ -285,7 +489,10 @@ impl TsDemuxer {
 
         if Some(pid) == self.video_pid {
             let counter = pkt[3] & 0x0f;
-            if let Some(previous) = self.video_continuity.replace(counter) {
+            if discontinuity {
+                self.video_continuity = Some(counter);
+                self.stats.video_discontinuities += 1;
+            } else if let Some(previous) = self.video_continuity.replace(counter) {
                 if counter == previous {
                     return None;
                 }
@@ -293,6 +500,7 @@ impl TsDemuxer {
                     // Unbounded video PES has no length check to reject a missing fragment.
                     self.pes_buf.clear();
                     self.video_gap = true;
+                    self.stats.video_cc_gaps += 1;
                 }
             }
             let emitted = if pusi && !self.pes_buf.is_empty() {
@@ -402,6 +610,10 @@ impl TsDemuxer {
             .video_codec
             .unwrap_or_else(|| infer_codec_from_annex_b(&annex_b));
         let is_keyframe = contains_keyframe(codec, &annex_b);
+        if is_keyframe {
+            // A freshly received keyframe repairs any preceding continuity gap.
+            self.video_gap = false;
+        }
         Some(VideoAccessUnit {
             codec,
             pts_90khz,
@@ -593,6 +805,93 @@ mod tests {
         assert_eq!(parsed.sequence, 7);
         assert_eq!(parsed.timestamp, 1000);
         assert_eq!(parsed.payload, b"PAYLOAD");
+    }
+
+    fn make_rtp(seq: u16, tag: u8) -> Vec<u8> {
+        let mut pkt = vec![0x80, 33, 0, 0, 0, 0, 0, 90, 0, 0, 0, 1, tag];
+        pkt[2..4].copy_from_slice(&seq.to_be_bytes());
+        pkt
+    }
+
+    #[test]
+    fn rtp_reorder_buffer_absorbs_swaps_duplicates_and_wraps() {
+        let mut buf = RtpReorderBuffer::new();
+        let t0 = Instant::now();
+
+        // In-order packet passes straight through.
+        let r0 = buf.push(&make_rtp(65534, 1), t0);
+        assert_eq!(r0.len(), 1);
+        assert_eq!(r0[0][12], 1);
+
+        // Out-of-order across 65535 -> 0 wrap-around.
+        assert_eq!(buf.push(&make_rtp(0, 3), t0), Vec::<Vec<u8>>::new());
+        assert_eq!(buf.push(&make_rtp(0, 3), t0), Vec::<Vec<u8>>::new());
+        let r1 = buf.push(&make_rtp(65535, 2), t0);
+        let tags: Vec<u8> = r1.iter().map(|p| p[12]).collect();
+        assert_eq!(tags, vec![2, 3]);
+
+        // Genuine loss releases after hold deadline without stalling forever.
+        assert_eq!(buf.push(&make_rtp(2, 5), t0), Vec::<Vec<u8>>::new());
+        assert_eq!(
+            buf.drain_expired(t0 + Duration::from_millis(5)),
+            Vec::<Vec<u8>>::new()
+        );
+        let expired = buf.drain_expired(t0 + Duration::from_millis(20));
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0][12], 5);
+
+        let stats = buf.take_stats();
+        assert!(stats.reordered >= 1);
+        assert!(stats.duplicates >= 1);
+        assert_eq!(stats.expired, 1);
+        assert_eq!(stats.lost_packets, 1);
+        assert_eq!(stats.max_jump, 1);
+    }
+
+    #[test]
+    fn discontinuity_indicator_is_ignored_and_keyframe_clears_gap() {
+        let mut demux = TsDemuxer::new();
+        let mut p1 = ts_packet(
+            0x101,
+            true,
+            &[0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0, 0, 0, 1, 0x41, 0x9a],
+        );
+        p1[3] |= 1;
+        assert_eq!(demux.push_media_packet(&p1), []);
+
+        // Build a legal adaptation-field discontinuity_indicator packet jumping CC from 1 -> 7.
+        let mut discont = [0xff_u8; TS_PACKET_SIZE];
+        discont[0] = TS_SYNC_BYTE;
+        discont[1] = 0x40 | 0x01; // PUSI + PID high
+        discont[2] = 0x01; // PID = 0x101
+        discont[3] = 0x30 | 7; // afc = 3 (adaptation + payload), cc = 7
+        discont[4] = 1; // adaptation_field_length = 1
+        discont[5] = 0x80; // discontinuity_indicator = 1
+        let pes_idr = [0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0, 0, 0, 1, 0x65, 0x88];
+        discont[6..6 + pes_idr.len()].copy_from_slice(&pes_idr);
+        let units = demux.push_media_packet(&discont);
+        assert_eq!(units.len(), 1);
+        assert!(!demux.take_video_gap());
+        assert_eq!(demux.take_stats().video_discontinuities, 1);
+
+        // Trigger a real CC gap, then emit a keyframe and verify `video_gap` self-heals.
+        let mut gap_pkt = ts_packet(
+            0x101,
+            true,
+            &[0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0, 0, 0, 1, 0x65, 0x99],
+        );
+        gap_pkt[3] |= 0x0c;
+        assert_eq!(demux.push_media_packet(&gap_pkt), []);
+        let mut next_start = ts_packet(
+            0x101,
+            true,
+            &[0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0, 0, 0, 1, 0x41, 0xaa],
+        );
+        next_start[3] |= 0x0d;
+        let units = demux.push_media_packet(&next_start);
+        assert_eq!(units.len(), 1);
+        assert!(matches!(&units[0], MediaAccessUnit::Video(v) if v.is_keyframe));
+        assert!(!demux.take_video_gap());
     }
 
     #[test]

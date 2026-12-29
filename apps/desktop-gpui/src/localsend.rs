@@ -354,6 +354,20 @@ impl Runtime {
             .is_some_and(|service| service.cancel_send(task_id))
     }
 
+    /// Pauses or resumes an in-flight outgoing task.
+    pub fn set_paused(&self, task_id: &str, paused: bool) -> bool {
+        self.service
+            .as_ref()
+            .is_some_and(|service| service.set_send_paused(task_id, paused))
+    }
+
+    /// Pauses or resumes the active incoming transfer.
+    pub fn set_receive_paused(&self, paused: bool) {
+        if let Some(service) = &self.service {
+            service.set_receive_paused(paused);
+        }
+    }
+
     /// Starts an outgoing transfer and records the task.
     pub fn send(
         &mut self,

@@ -21,6 +21,7 @@ mod localsend;
 mod logger;
 mod login;
 mod mirror;
+mod notification_toast;
 mod screenshot;
 mod service;
 mod settings;
@@ -28,6 +29,7 @@ mod shelf_drag_out;
 mod tray;
 mod tray_menu;
 mod tray_panel;
+mod touch;
 mod trust;
 mod ui;
 mod update;
@@ -105,6 +107,8 @@ impl gpui::AssetSource for Icons {
             "icons/lab-home.svg" => include_bytes!("../assets/icons/lab-home.svg"),
             "icons/lab-laptop.svg" => include_bytes!("../assets/icons/lab-laptop.svg"),
             "icons/lab-menu.svg" => include_bytes!("../assets/icons/lab-menu.svg"),
+            "icons/lab-pause.svg" => include_bytes!("../assets/icons/lab-pause.svg"),
+            "icons/lab-play.svg" => include_bytes!("../assets/icons/lab-play.svg"),
             "icons/lab-phone.svg" => include_bytes!("../assets/icons/lab-phone.svg"),
             "icons/lab-radar.svg" => include_bytes!("../assets/icons/lab-radar.svg"),
             "icons/lab-refresh.svg" => include_bytes!("../assets/icons/lab-refresh.svg"),
@@ -338,8 +342,13 @@ fn main() {
     if screenshot_dir.is_some() {
         app::disable_service_for_screenshots();
     } else if SingleInstance::acquire().is_none() {
-        // Second instance: tell the resident one to open its panel and leave.
-        tray::show_resident_panel();
+        // Second instance: a manual launch raises the resident panel. An
+        // autostart launch (Run key plus the logon scheduled task can both
+        // fire) only needs the resident instance to keep running, so never
+        // pop the panel open in that case.
+        if !crate::autostart::is_autostart_launch() {
+            tray::show_resident_panel();
+        }
         return;
     } else if let Err(error) = mc_identity::storage::migrate_legacy_storage() {
         // An old build stored credentials next to the executable (or another
@@ -408,6 +417,7 @@ fn main() {
                         );
                         let _ = appearance::apply_backdrop(hwnd, false);
                     }
+                    tray::bind_panel(window);
                     window.on_window_should_close(cx, |_window, cx| {
                         if tray::quit_requested() || QUITTING.load(Ordering::SeqCst) {
                             return true;
@@ -452,6 +462,7 @@ fn main() {
                         point(px(shelf_x), px(shelf_y)),
                         size(px(shelf_w), px(shelf_h)),
                     );
+                    let shelf_root = root.clone();
                     let shelf = cx
                         .open_window(
                             WindowOptions {
@@ -487,7 +498,7 @@ fn main() {
                                     let _ = appearance::set_window_corner(hwnd, false);
                                     let _ = appearance::disable_non_client_rendering(hwnd);
                                 }
-                                cx.new(|cx| drop_shelf::DropShelfView::new(root, window, cx))
+                                cx.new(|cx| drop_shelf::DropShelfView::new(shelf_root, window, cx))
                             },
                         )
                         .await;
@@ -498,6 +509,49 @@ fn main() {
                             });
                         }
                         Err(error) => eprintln!("<- 无法创建快速发送小窗：{error}"),
+                    }
+
+                    let toast_root = root.clone();
+                    let toast_bounds = Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(
+                            px(notification_toast::WINDOW_W),
+                            px(notification_toast::WINDOW_H),
+                        ),
+                    );
+                    let toast = cx
+                        .open_window(
+                            WindowOptions {
+                                window_bounds: Some(WindowBounds::Windowed(toast_bounds)),
+                                is_resizable: false,
+                                is_minimizable: false,
+                                focus: false,
+                                show: false,
+                                kind: WindowKind::PopUp,
+                                window_background: WindowBackgroundAppearance::Transparent,
+                                titlebar: Some(TitlebarOptions {
+                                    title: Some(SharedString::from(
+                                        notification_toast::WINDOW_TITLE,
+                                    )),
+                                    appears_transparent: true,
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            },
+                            move |window, cx| {
+                                prepare_tray_window(window);
+                                cx.new(|cx| {
+                                    notification_toast::NotificationToastView::new(
+                                        toast_root,
+                                        window,
+                                        cx,
+                                    )
+                                })
+                            },
+                        )
+                        .await;
+                    if let Err(error) = toast {
+                        eprintln!("<- 无法创建通知浮窗：{error}");
                     }
                 }
                 if let Some(dir) = screenshot_dir {
@@ -518,7 +572,8 @@ fn main() {
                 if !crate::autostart::is_autostart_launch() {
                     tray::show_panel();
                 }
-                // The panel and drop shelf start hidden. Once startup has
+                // The panel, drop shelf and notification toast start hidden.
+                // Once startup has
                 // settled, page out their working set like the panel-close
                 // and end-of-media paths do.
                 app::schedule_idle_working_set_trim();

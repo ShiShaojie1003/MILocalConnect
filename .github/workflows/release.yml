@@ -11,9 +11,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 1.1.3)"
+        description: "Release version (e.g. 1.2.4)"
         required: false
-        default: "1.1.3"
+        default: "1.2.4"
         type: string
 
 concurrency:
@@ -24,8 +24,8 @@ permissions:
   contents: write
 
 jobs:
-  # Tag builds only: formatting, lint, unit/integration tests and Swift tests
-  # run in the separate CI workflow so a release is not held up by that suite.
+  # Tag builds only: the Windows release build runs here; formatting, lint and
+  # tests are handled by the separate CI workflow.
   build-windows:
     name: Build Windows (x86_64)
     runs-on: windows-latest
@@ -46,7 +46,7 @@ jobs:
             $raw = $env:GITHUB_REF_NAME
           } else {
             $raw = '${{ inputs.version }}'
-            if (-not $raw) { $raw = '1.1.3' }
+            if (-not $raw) { $raw = '1.2.4' }
           }
           $version = $raw.TrimStart('v', 'V')
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
@@ -117,7 +117,7 @@ jobs:
           $exitCode = $proc.ExitCode
           $pngs = @(Get-ChildItem -LiteralPath $shots -Filter '*.png' -ErrorAction SilentlyContinue)
           Write-Host ("screenshot smoke: exit={0}, png={1}, peak working set={2:N1} MiB" -f $exitCode, $pngs.Count, ($peak / 1MB))
-          if ($exitCode -ne 0 -or $pngs.Count -ne 17) { throw "screenshot smoke failed" }
+          if ($exitCode -ne 0 -or $pngs.Count -ne 18) { throw "screenshot smoke failed" }
 
       - name: Upload Windows build artifact
         uses: actions/upload-artifact@v4

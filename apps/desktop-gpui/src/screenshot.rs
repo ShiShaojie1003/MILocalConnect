@@ -42,7 +42,7 @@ struct PageShot {
 }
 
 /// Sidebar tabs in order, then every settings sub-page in tab order.
-const PAGE_SHOTS: [PageShot; 13] = [
+const PAGE_SHOTS: [PageShot; 14] = [
     PageShot {
         name: "overview",
         tab: 0,
@@ -89,24 +89,29 @@ const PAGE_SHOTS: [PageShot; 13] = [
         section: Some(1),
     },
     PageShot {
-        name: "settings-account",
+        name: "settings-privacy",
         tab: 7,
         section: Some(2),
     },
     PageShot {
-        name: "settings-diagnostics",
+        name: "settings-account",
         tab: 7,
         section: Some(3),
     },
     PageShot {
-        name: "settings-receive",
+        name: "settings-diagnostics",
         tab: 7,
         section: Some(4),
     },
     PageShot {
-        name: "settings-about",
+        name: "settings-receive",
         tab: 7,
         section: Some(5),
+    },
+    PageShot {
+        name: "settings-about",
+        tab: 7,
+        section: Some(6),
     },
 ];
 

@@ -77,4 +77,4 @@ displayName = Resources.getString(R.string.global_my, getDeviceModelName(device)
 ## 相关实现
 
 - 「本机广播名称」的链路只用于广播/投屏名称，不参与 `getDeviceModelName()` 计算。
-- 文件拖入/互传与设备类型的关联见 [macOS 功能清单](macos-features.md) 与 [跨平台职责](cross-platform.md)；Windows 侧说明见 [Windows 客户端](windows-port.md)。
+- Windows 侧文件拖入/互传与设备类型的关联见 [Windows 客户端](windows-port.md)。

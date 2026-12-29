@@ -531,6 +531,28 @@ impl LocalSendService {
         false
     }
 
+    /// Pauses or resumes an outgoing transfer between upload chunks.
+    pub fn set_send_paused(&self, task_id: &str, paused: bool) -> bool {
+        let tokens = self
+            .send_tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cancel) = tokens.get(task_id) {
+            if paused {
+                cancel.pause();
+            } else {
+                cancel.resume();
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Pauses or resumes the active incoming transfer body.
+    pub fn set_receive_paused(&self, paused: bool) {
+        self.control.set_paused(paused);
+    }
+
     /// Stops the receiver and discovery workers.
     pub fn stop(&mut self) {
         if self.stopped.swap(true, Ordering::SeqCst) {

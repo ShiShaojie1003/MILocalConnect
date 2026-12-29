@@ -29,14 +29,14 @@ git remote set-url --push origin no_push
 
 | 层 | 目录 | 规则 |
 | --- | --- | --- |
-| 产品层（自由重构） | `apps/desktop-gpui/`、`macos/`、`scripts/`、`tools/`、`docs/`、`README.md`、`CHANGELOG.md`、打包与 CI 配置 | 随便改：UI、显示名、图标、目录名、可执行名、Bundle ID |
-| 边界层（谨慎改） | `crates/mc-ffi`、`crates/mc-daemon` | 尽量只加不改：新函数、新子命令、新 crate；C ABI / FFI 符号名保持稳定 |
+| 产品层（自由重构） | `apps/desktop-gpui/`、`scripts/`、`tools/`、`docs/`、`README.md`、`CHANGELOG.md`、打包与 CI 配置 | 随便改：UI、显示名、图标、目录名、可执行名 |
+| 边界层（谨慎改） | `crates/mc-daemon` | 尽量只加不改：新函数、新子命令、新 crate |
 | 核心层（跟随上游） | `crates/mc-proto`、`mc-discovery`、`mc-identity`、`mc-transport`、`mc-express`、`mc-clipboard`、`mc-ble`、`mc-core`、`mc-mirror` | 默认只读；同步时整块恢复为上游版本，本地方差放进 `patches/core/*.patch` |
 
 **命名规则**
 
 - 可以改：应用显示名、窗口标题、图标、目录名（如 `MILocalConnect`）、可执行文件名、打包产物名、文档文案。
-- 不要改：`crates/mc-*` 的包名、公开模块路径、`#[no_mangle]` 符号、`libmc_ffi.a` / `mc_ffi.h` 命名、workspace members 路径。这些一旦改名，上游每次改动核心都要手工逐行移植。
+- 不要改：`crates/mc-*` 的包名、公开模块路径、`#[no_mangle]` 符号、workspace members 路径。这些一旦改名，上游每次改动核心都要手工逐行移植。
 - `crates/` 里的品牌描述文字（如 `description = "... for MILocalConnect ..."`）属于产品层文案，同步时被上游覆盖属预期，不建补丁。
 
 **提交纪律**：一个提交只碰一层。改 UI 的提交别顺手带 `crates/` 改动，改核心的单独成提交。
@@ -103,7 +103,7 @@ git diff upstream/main -- crates/mc-proto/src/platform.rs > patches/core/001-dev
 
 3. 同步时脚本会用 `git apply --3way` 重放；上游已包含同样修复导致补丁失效时，直接删除或改写该补丁。
 
-边界层（`mc-daemon`、`mc-ffi`）的本地改动正常提交在 `local` 上，随 merge 一起解决冲突，不放进 `patches/core/`。
+边界层（`mc-daemon`）的本地改动正常提交在 `local` 上，随 merge 一起解决冲突，不放进 `patches/core/`。
 
 ## 7. 备份自己的提交（不碰原仓库）
 

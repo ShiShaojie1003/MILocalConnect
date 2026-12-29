@@ -63,6 +63,11 @@ pub(crate) enum ShelfOutcome {
     Done {
         /// User-facing completion summary.
         summary: String,
+        /// Single received file to open with the system default handler.
+        open_file: Option<std::path::PathBuf>,
+        /// Whether this outcome belongs to an outbound send. Sends show a
+        /// read-only completed badge instead of opening a folder.
+        sent: bool,
     },
     /// The service reported a failure; the shelf offers retry or close.
     Failed(String),
@@ -85,6 +90,29 @@ pub(crate) enum ShelfPhase {
     Done,
     /// The service rejected the transfer; retry or close.
     Failed,
+}
+
+/// Action shown on the right of the capsule for a completed transfer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShelfDoneAction {
+    /// Open the single received file with the default application.
+    OpenFile,
+    /// Open the receive directory.
+    OpenFolder,
+    /// Outbound send already finished; show a non-interactive completed badge.
+    Completed,
+}
+
+fn done_action(outcome: Option<&ShelfOutcome>) -> ShelfDoneAction {
+    match outcome {
+        Some(ShelfOutcome::Done { sent: true, .. }) => ShelfDoneAction::Completed,
+        Some(ShelfOutcome::Done {
+            open_file: Some(_),
+            sent: false,
+            ..
+        }) => ShelfDoneAction::OpenFile,
+        _ => ShelfDoneAction::OpenFolder,
+    }
 }
 
 /// Derives the visible phase from local staging and real service state.
@@ -362,10 +390,10 @@ impl Render for DropShelfView {
         let phase = root.shelf_phase();
         let expanded = root.shelf_expanded();
         let files = root.shelf_files_len();
-        let message = root.shelf_message();
         let outcome = root.shelf_outcome();
         let progress = root.shelf_progress();
         let local_sending = root.shelf_local_sending();
+        let paused = root.shelf_paused();
         let receive = root.shelf_receive_session();
         let receive_progress = root.shelf_receive_progress();
         let discovering = root.shelf_discovering();
@@ -404,19 +432,12 @@ impl Render for DropShelfView {
                 },
             ),
             ShelfPhase::Sending => {
-                let detail = if local_sending {
-                    progress.map_or_else(
-                        || "正在通过 LocalSend 传送".to_owned(),
-                        |(sent, total)| {
-                            if total > 0 {
-                                format!("{} / {}", format_bytes(sent), format_bytes(total))
-                            } else {
-                                "正在通过 LocalSend 传送".to_owned()
-                            }
-                        },
-                    )
+                let detail = if paused {
+                    "已暂停".to_owned()
+                } else if let Some((sent, total)) = progress.filter(|(_, total)| *total > 0) {
+                    format!("{} / {}", format_bytes(sent), format_bytes(total))
                 } else {
-                    message.unwrap_or_else(|| "正在通过小米互传传送".to_owned())
+                    "正在发送...".to_owned()
                 };
                 ("正在传送".to_owned(), detail)
             }
@@ -432,21 +453,25 @@ impl Render for DropShelfView {
                         ),
                     ),
                     Some(session) => {
-                        let detail = receive_progress.map_or_else(
-                            || "正在保存文件".to_owned(),
-                            |(received, total)| {
-                                if total > 0 {
-                                    format!(
-                                        "{} 正在发送 · {} / {}",
-                                        session.sender.alias,
-                                        format_bytes(received),
-                                        format_bytes(total)
-                                    )
-                                } else {
-                                    "正在保存文件".to_owned()
-                                }
-                            },
-                        );
+                        let detail = if paused {
+                            "已暂停".to_owned()
+                        } else {
+                            receive_progress.map_or_else(
+                                || "正在保存文件".to_owned(),
+                                |(received, total)| {
+                                    if total > 0 {
+                                        format!(
+                                            "{} 正在发送 · {} / {}",
+                                            session.sender.alias,
+                                            format_bytes(received),
+                                            format_bytes(total)
+                                        )
+                                    } else {
+                                        "正在保存文件".to_owned()
+                                    }
+                                },
+                            )
+                        };
                         ("正在接收文件".to_owned(), detail)
                     }
                     None => ("正在接收文件".to_owned(), "MILocalConnect".to_owned()),
@@ -455,7 +480,7 @@ impl Render for DropShelfView {
             ShelfPhase::Done => (
                 "传输完成".to_owned(),
                 match outcome.as_ref() {
-                    Some(ShelfOutcome::Done { summary }) => summary.clone(),
+                    Some(ShelfOutcome::Done { summary, .. }) => summary.clone(),
                     _ => String::new(),
                 },
             ),
@@ -467,21 +492,6 @@ impl Render for DropShelfView {
                 },
             ),
         };
-        // Keep a progress surface visible for every sending state. Xiaomi
-        // transfers currently do not expose byte-level progress, so they use
-        // an indeterminate-looking fill instead of collapsing to an empty row.
-        let percent = if phase == ShelfPhase::Receiving && receive.is_some() {
-            receive_progress.and_then(|(received, total)| {
-                (total > 0).then(|| ((received as f64 / total as f64).clamp(0.0, 1.0) * 100.0).round())
-            })
-        } else if phase == ShelfPhase::Sending && local_sending {
-            progress.and_then(|(sent, total)| {
-                (total > 0).then(|| ((sent as f64 / total as f64).clamp(0.0, 1.0) * 100.0).round())
-            })
-        } else {
-            None
-        };
-
         // Capsule action buttons per state.
         let mut extras: Vec<gpui::AnyElement> = Vec::new();
         match phase {
@@ -532,18 +542,6 @@ impl Render for DropShelfView {
                         },
                     ));
                 }
-                let progress_label =
-                    percent.map_or_else(|| "传输中".to_owned(), |pct| format!("{pct:.0}%"));
-                extras.push(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(px(design(13.)))
-                        .line_height(px(design(18.)))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(argb(p.accent_text))
-                        .child(progress_label)
-                        .into_any_element(),
-                );
             }
             ShelfPhase::Receiving => {
                 if let Some(session) = receive.as_ref().filter(|session| session.state == "pending") {
@@ -573,33 +571,52 @@ impl Render for DropShelfView {
                             });
                         },
                     ));
-                } else {
-                    let progress_label = percent
-                        .map_or_else(|| "接收中".to_owned(), |pct| format!("{pct:.0}%"));
+                }
+            }
+            ShelfPhase::Done => match done_action(outcome.as_ref()) {
+                ShelfDoneAction::Completed => {
                     extras.push(
                         div()
+                            .id("shelf-done")
+                            .debug_selector(|| "shelf-done".into())
+                            .h(px(design(32.)))
+                            .px(px(design(12.)))
                             .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(design(16.)))
+                            .bg(argb(p.success_bg))
+                            .text_color(argb(p.success))
                             .text_size(px(design(13.)))
                             .line_height(px(design(18.)))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(argb(p.accent_text))
-                            .child(progress_label)
+                            .child("已完成")
                             .into_any_element(),
                     );
                 }
-            }
-            ShelfPhase::Done => {
-                let root_open = self.root.clone();
-                extras.push(action_button(
-                    "shelf-open-folder",
-                    "打开文件夹",
-                    false,
-                    &p,
-                    move |_, _, app| {
-                        root_open.update(app, |root, _cx| root.shelf_open_destination());
-                    },
-                ));
-            }
+                action => {
+                    let root_open = self.root.clone();
+                    let opens_file = action == ShelfDoneAction::OpenFile;
+                    extras.push(action_button(
+                        if opens_file {
+                            "shelf-open-file"
+                        } else {
+                            "shelf-open-folder"
+                        },
+                        if opens_file {
+                            "打开文件"
+                        } else {
+                            "打开文件夹"
+                        },
+                        false,
+                        &p,
+                        move |_, _, app| {
+                            root_open.update(app, |root, _cx| root.shelf_open_destination());
+                        },
+                    ));
+                }
+            },
             ShelfPhase::Failed => {
                 let root_retry = self.root.clone();
                 extras.push(action_button(
@@ -640,6 +657,7 @@ impl Render for DropShelfView {
             ));
 
         let drag_root = self.root.clone();
+        let dismiss_root = self.root.clone();
         let drag_handle = div()
             .id("shelf-drag-handle")
             .debug_selector(|| "shelf-drag-handle".into())
@@ -649,15 +667,21 @@ impl Render for DropShelfView {
             .flex_row()
             .items_center()
             .gap(px(design(10.)))
-            .when(phase == ShelfPhase::Staged, |element| {
-                element.cursor_move().on_mouse_down(
-                    gpui::MouseButton::Left,
-                    move |_, _window, app| {
+            .when(phase == ShelfPhase::Staged, |element| element.cursor_move())
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                move |event, _window, app| {
+                    if event.click_count >= 2 {
+                        let root = dismiss_root.clone();
+                        root.update(app, |root, cx| root.dismiss_shelf(cx));
+                        return;
+                    }
+                    if phase == ShelfPhase::Staged {
                         let paths = drag_root.read(app).shelf_files_for_drag();
                         let _ = crate::shelf_drag_out::begin(paths);
-                    },
-                )
-            })
+                    }
+                },
+            )
             .child(circular_tile)
             .child(
                 div()
@@ -692,29 +716,59 @@ impl Render for DropShelfView {
         let mut capsule_children: Vec<gpui::AnyElement> = vec![drag_handle.into_any_element()];
         capsule_children.extend(extras);
 
-        let progress_row: Option<gpui::AnyElement> = (phase == ShelfPhase::Sending).then(|| {
-            #[allow(clippy::cast_possible_truncation)]
-            let fraction = percent.map_or(0.32, |pct| (pct / 100.0).clamp(0.0, 1.0)) as f32;
+        let active_transfer = phase == ShelfPhase::Sending
+            || (phase == ShelfPhase::Receiving
+                && receive
+                    .as_ref()
+                    .is_some_and(|session| session.state != "pending"));
+        let ring: Option<gpui::AnyElement> = active_transfer.then(|| {
+            let fraction = if phase == ShelfPhase::Sending {
+                progress
+            } else {
+                receive_progress
+            }
+            .and_then(|(sent, total)| {
+                #[allow(clippy::cast_possible_truncation)]
+                (total > 0).then(|| (sent as f64 / total as f64).clamp(0.0, 1.0) as f32)
+            });
+            let size = 34.0;
+            let toggle_root = self.root.clone();
+            let button = lab::icon_button(
+                SharedString::from("shelf-toggle-pause"),
+                if paused {
+                    "icons/lab-play.svg"
+                } else {
+                    "icons/lab-pause.svg"
+                },
+                12.,
+                24.,
+                p.accent_text,
+                &p,
+                move |_, _, app| {
+                    toggle_root.update(app, |root, cx| root.shelf_toggle_pause(cx));
+                },
+            );
             div()
-                .w_full()
-                .pt(px(design(7.)))
+                .debug_selector(|| "shelf-progress-ring".into())
+                .relative()
+                .w(px(size))
+                .h(px(size))
+                .flex_shrink_0()
+                .child(lab::progress_ring(fraction, &p))
                 .child(
                     div()
-                        .w_full()
-                        .h(px(design(5.)))
-                        .rounded(px(design(3.)))
-                        .bg(argb(p.bg_tertiary))
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .h_full()
-                                .w(gpui::relative(fraction))
-                                .rounded(px(design(3.)))
-                                .bg(argb(p.accent)),
-                        ),
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(button),
                 )
                 .into_any_element()
         });
+        if let Some(ring) = ring {
+            capsule_children.push(ring);
+        }
 
         let capsule = div()
             .id("shelf-capsule")
@@ -724,21 +778,13 @@ impl Render for DropShelfView {
             .flex_shrink_0()
             .px(px(CAPSULE_PAD_X))
             .flex()
-            .flex_col()
-            .justify_center()
+            .flex_row()
+            .items_center()
+            .gap(px(design(10.)))
             .rounded(px(design(28.)))
             .bg(argb(p.card_fill()))
             .shadow(vec![lab::soft_shadow(0.22, design(22.), design(8.))])
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(design(10.)))
-                    .children(capsule_children),
-            )
-            .children(progress_row);
+            .children(capsule_children);
 
         // Expanded device picker: sits above the capsule for bottom anchors
         // and below it for top anchors, so it always grows toward the screen.
@@ -918,6 +964,7 @@ impl Render for DropShelfView {
         let root_over = self.root.clone();
         let root_exit = self.root.clone();
         let root_drop = self.root.clone();
+        let root_hover = self.root.clone();
         let content = if bottom {
             vec![picker, capsule.into_any_element()]
         } else {
@@ -943,6 +990,10 @@ impl Render for DropShelfView {
                     root_exit.update(cx, |root, cx| root.set_shelf_drag_over(false, cx));
                 }),
             )
+            .on_hover(move |hovered, _window, app| {
+                let hovered = *hovered;
+                root_hover.update(app, |root, cx| root.set_shelf_hovered(hovered, cx));
+            })
             .on_drop(
                 cx.listener(move |_, paths: &gpui::ExternalPaths, _window, cx| {
                     let paths = paths.paths().to_vec();
@@ -1013,6 +1064,8 @@ mod tests {
     fn shelf_phase_follows_drag_stage_send_and_terminal_outcomes() {
         let done = ShelfOutcome::Done {
             summary: "ok".to_owned(),
+            open_file: None,
+            sent: true,
         };
         let failed = ShelfOutcome::Failed("offline".to_owned());
         assert_eq!(shelf_phase(0, false, false, None), ShelfPhase::Idle);
@@ -1028,6 +1081,28 @@ mod tests {
             shelf_phase(2, false, false, Some(&failed)),
             ShelfPhase::Failed
         );
+    }
+
+    #[test]
+    fn done_action_distinguishes_send_receive_and_received_file() {
+        let sent = ShelfOutcome::Done {
+            summary: "已发送".to_owned(),
+            open_file: None,
+            sent: true,
+        };
+        let single = ShelfOutcome::Done {
+            summary: "已接收 a.jpg".to_owned(),
+            open_file: Some(std::path::PathBuf::from("C:/tmp/a.jpg")),
+            sent: false,
+        };
+        let multiple = ShelfOutcome::Done {
+            summary: "已接收 2 个文件".to_owned(),
+            open_file: None,
+            sent: false,
+        };
+        assert_eq!(done_action(Some(&sent)), ShelfDoneAction::Completed);
+        assert_eq!(done_action(Some(&single)), ShelfDoneAction::OpenFile);
+        assert_eq!(done_action(Some(&multiple)), ShelfDoneAction::OpenFolder);
     }
 
     #[test]

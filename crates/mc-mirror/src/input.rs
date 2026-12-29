@@ -11,7 +11,7 @@
 //! Android and the wire protocol use; a bottom-left host (`AppKit` flips `y`
 //! before calling in.
 
-use crate::wire::{CommandType, MouseAction, TouchAction};
+use crate::wire::{CommandType, FingerCoord, MouseAction, ProtoFinger, TouchAction};
 
 /// An axis-aligned rectangle in view pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -576,6 +576,277 @@ pub fn click_actions() -> [(TouchAction, bool); 2] {
     [(TouchAction::Down, true), (TouchAction::Up, false)]
 }
 
+const ACTION_POINTER_DOWN: u32 = 5;
+const ACTION_POINTER_UP: u32 = 6;
+
+/// Platform-independent multi-touch state machine producing Android
+/// `ProtoFinger` frames.
+///
+/// Hosts supply opaque contact IDs (macOS `NSTouch.identity` hash/pointer,
+/// Windows `WM_POINTER*` `pointerId`) and phone-pixel coordinates. The tracker
+/// assigns compact Android `pointer_id` values in `0..ProtoFinger::MAX_POINTERS`,
+/// emits properly indexed `ACTION_POINTER_DOWN` / `ACTION_POINTER_UP` frames,
+/// and supports [`Self::reconcile`] so a dropped OS `ended` event can never
+/// leave a contact stuck active forever.
+#[derive(Debug, Default, Clone)]
+pub struct TouchTracker {
+    active: Vec<(u64, FingerCoord)>,
+}
+
+impl TouchTracker {
+    /// Creates an empty tracker.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { active: Vec::new() }
+    }
+
+    /// Whether there are no active contacts.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.active.is_empty()
+    }
+
+    /// Number of currently active contacts.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.active.len()
+    }
+
+    /// Whether `host_id` is currently tracked as active.
+    #[must_use]
+    pub fn contains(&self, host_id: u64) -> bool {
+        self.active.iter().any(|(id, _)| *id == host_id)
+    }
+
+    fn alloc_pointer_id(&self) -> Option<i32> {
+        let max = i32::try_from(ProtoFinger::MAX_POINTERS).ok()?;
+        (0..max).find(|candidate| {
+            !self
+                .active
+                .iter()
+                .any(|(_, coord)| coord.pointer_id == *candidate)
+        })
+    }
+
+    fn frame(&self, action: u32) -> Option<ProtoFinger> {
+        let coords: Vec<FingerCoord> = self.active.iter().map(|(_, coord)| *coord).collect();
+        ProtoFinger::from_pointers(action, &coords)
+    }
+
+    /// Starts tracking a contact. If `host_id` is already tracked, updates its
+    /// position and returns a move frame only if the coordinates changed.
+    pub fn pointer_down(&mut self, host_id: u64, x: i32, y: i32) -> Option<ProtoFinger> {
+        if self.contains(host_id) {
+            return self.pointer_move(host_id, x, y);
+        }
+        let pointer_id = self.alloc_pointer_id()?;
+        let index = u32::try_from(self.active.len()).ok()?;
+        self.active
+            .push((host_id, FingerCoord { x, y, pointer_id }));
+        let action = if index == 0 {
+            TouchAction::Down as u32
+        } else {
+            ACTION_POINTER_DOWN | (index << 8)
+        };
+        self.frame(action)
+    }
+
+    /// Updates an active contact's position, emitting `ACTION_MOVE` only when
+    /// coordinates actually change.
+    pub fn pointer_move(&mut self, host_id: u64, x: i32, y: i32) -> Option<ProtoFinger> {
+        let entry = self.active.iter_mut().find(|(id, _)| *id == host_id)?;
+        if entry.1.x == x && entry.1.y == y {
+            return None;
+        }
+        entry.1.x = x;
+        entry.1.y = y;
+        self.frame(TouchAction::Move as u32)
+    }
+
+    /// Ends an active contact, emitting `ACTION_POINTER_UP` (when other
+    /// fingers remain) or `ACTION_UP` (for the final finger).
+    pub fn pointer_up(
+        &mut self,
+        host_id: u64,
+        x: Option<i32>,
+        y: Option<i32>,
+    ) -> Option<ProtoFinger> {
+        let index = self.active.iter().position(|(id, _)| *id == host_id)?;
+        if let (Some(nx), Some(ny)) = (x, y) {
+            self.active[index].1.x = nx;
+            self.active[index].1.y = ny;
+        }
+        let action = if self.active.len() == 1 {
+            TouchAction::Up as u32
+        } else {
+            ACTION_POINTER_UP | (u32::try_from(index).ok()? << 8)
+        };
+        let frame = self.frame(action);
+        self.active.remove(index);
+        frame
+    }
+
+    /// Lifts every active contact not present in `live_host_ids`.
+    ///
+    /// Call this on platforms where the OS can drop or replace touch identities
+    /// without delivering an explicit `ended` event.
+    pub fn reconcile(&mut self, live_host_ids: &[u64]) -> Vec<ProtoFinger> {
+        let stale: Vec<u64> = self
+            .active
+            .iter()
+            .filter_map(|(id, _)| (!live_host_ids.contains(id)).then_some(*id))
+            .collect();
+        stale
+            .into_iter()
+            .filter_map(|id| self.pointer_up(id, None, None))
+            .collect()
+    }
+
+    /// Cancels all active contacts in a single `ACTION_CANCEL` frame.
+    pub fn cancel_all(&mut self) -> Option<ProtoFinger> {
+        if self.active.is_empty() {
+            return None;
+        }
+        let frame = self.frame(TouchAction::Cancel as u32);
+        self.active.clear();
+        frame
+    }
+}
+
+/// Outcome of a vertical touch-drag update for scrollable desktop panels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TouchScrollUpdate {
+    /// Contact is not being tracked as a scroll candidate.
+    Ignored,
+    /// Below the drag threshold; keep waiting to distinguish tap from scroll.
+    Pending,
+    /// Horizontal movement dominated the gesture; let the host ignore scroll.
+    Horizontal,
+    /// Active vertical scroll delta in scroll lines (positive scrolls up).
+    ScrollLines(f32),
+}
+
+/// Outcome when a touch-scroll candidate lifts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TouchScrollEnd {
+    /// Contact was not tracked.
+    Ignored,
+    /// Movement stayed under the drag threshold; replay as a tap click.
+    Tap,
+    /// Contact scrolled the viewport; suppress click synthesis.
+    Scrolled,
+}
+
+/// Converts a single-finger vertical touchscreen drag into scroll lines for
+/// desktop panels whose UI toolkit lacks native touch-drag scrolling.
+#[derive(Debug, Clone)]
+pub struct TouchScrollTracker {
+    threshold_px: f32,
+    px_per_line: f32,
+    active: Option<TouchScrollContact>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TouchScrollContact {
+    pointer_id: u32,
+    start_x: f32,
+    start_y: f32,
+    last_y: f32,
+    mode: TouchScrollMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TouchScrollMode {
+    Pending,
+    Vertical,
+    Horizontal,
+}
+
+impl TouchScrollTracker {
+    /// Creates a tracker with the given drag threshold and pixels-per-line
+    /// ratio (both in physical pixels, already scaled for DPI).
+    #[must_use]
+    pub fn new(threshold_px: f32, px_per_line: f32) -> Self {
+        Self {
+            threshold_px: threshold_px.max(1.0),
+            px_per_line: px_per_line.max(1.0),
+            active: None,
+        }
+    }
+
+    /// Starts tracking a new contact if none is currently active.
+    /// Returns `true` when this tracker claimed `pointer_id`.
+    pub fn down(&mut self, pointer_id: u32, x: f32, y: f32) -> bool {
+        if self.active.is_some() {
+            return false;
+        }
+        self.active = Some(TouchScrollContact {
+            pointer_id,
+            start_x: x,
+            start_y: y,
+            last_y: y,
+            mode: TouchScrollMode::Pending,
+        });
+        true
+    }
+
+    /// Feeds a contact movement update.
+    pub fn update(&mut self, pointer_id: u32, x: f32, y: f32) -> TouchScrollUpdate {
+        let Some(contact) = self.active.as_mut().filter(|c| c.pointer_id == pointer_id) else {
+            return TouchScrollUpdate::Ignored;
+        };
+        match contact.mode {
+            TouchScrollMode::Horizontal => TouchScrollUpdate::Horizontal,
+            TouchScrollMode::Pending => {
+                let dx = (x - contact.start_x).abs();
+                let dy = (y - contact.start_y).abs();
+                if dx.max(dy) < self.threshold_px {
+                    return TouchScrollUpdate::Pending;
+                }
+                if dy >= dx {
+                    contact.mode = TouchScrollMode::Vertical;
+                    let delta = (y - contact.last_y) / self.px_per_line;
+                    contact.last_y = y;
+                    TouchScrollUpdate::ScrollLines(delta)
+                } else {
+                    contact.mode = TouchScrollMode::Horizontal;
+                    TouchScrollUpdate::Horizontal
+                }
+            }
+            TouchScrollMode::Vertical => {
+                let delta = (y - contact.last_y) / self.px_per_line;
+                contact.last_y = y;
+                TouchScrollUpdate::ScrollLines(delta)
+            }
+        }
+    }
+
+    /// Finishes tracking `pointer_id`.
+    pub fn up(&mut self, pointer_id: u32) -> TouchScrollEnd {
+        let Some(contact) = self.active else {
+            return TouchScrollEnd::Ignored;
+        };
+        if contact.pointer_id != pointer_id {
+            return TouchScrollEnd::Ignored;
+        }
+        self.active = None;
+        match contact.mode {
+            TouchScrollMode::Pending => TouchScrollEnd::Tap,
+            TouchScrollMode::Vertical | TouchScrollMode::Horizontal => TouchScrollEnd::Scrolled,
+        }
+    }
+
+    /// Cancels the active contact if it matches `pointer_id` (or unconditionally
+    /// when `None`).
+    pub fn cancel(&mut self, pointer_id: Option<u32>) {
+        match (self.active, pointer_id) {
+            (Some(c), Some(id)) if c.pointer_id == id => self.active = None,
+            (_, None) => self.active = None,
+            _ => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -848,5 +1119,79 @@ mod tests {
         );
         assert_eq!(escape_command(), CommandType::Back);
         assert_eq!(click_actions()[0].0, TouchAction::Down);
+    }
+
+    #[test]
+    fn touch_tracker_handles_multitouch_and_stale_reconciliation() {
+        let mut tracker = TouchTracker::new();
+        assert!(tracker.is_empty());
+
+        let f0 = tracker.pointer_down(100, 10, 20).expect("first down");
+        assert_eq!(f0.action, TouchAction::Down as u32);
+        assert_eq!(f0.coords.len(), 1);
+        assert_eq!(f0.coords[0].pointer_id, 0);
+
+        // Unchanged move is suppressed.
+        assert!(tracker.pointer_move(100, 10, 20).is_none());
+
+        let f1 = tracker.pointer_down(200, 50, 60).expect("second down");
+        assert_eq!(f1.action, ACTION_POINTER_DOWN | (1 << 8));
+        assert_eq!(f1.coords.len(), 2);
+        assert_eq!(f1.coords[1].pointer_id, 1);
+
+        let moved = tracker.pointer_move(200, 55, 65).expect("second move");
+        assert_eq!(moved.action, TouchAction::Move as u32);
+        assert_eq!(moved.coords[1].x, 55);
+
+        // Reconcile drops contact 100 when the OS lost its ended event.
+        let lifted = tracker.reconcile(&[200]);
+        assert_eq!(lifted.len(), 1);
+        assert_eq!(lifted[0].action, ACTION_POINTER_UP);
+        assert_eq!(lifted[0].coords.len(), 2);
+        assert_eq!(tracker.len(), 1);
+
+        let up = tracker
+            .pointer_up(200, Some(56), Some(66))
+            .expect("last up");
+        assert_eq!(up.action, TouchAction::Up as u32);
+        assert_eq!(up.coords.len(), 1);
+        assert_eq!(up.coords[0].x, 56);
+        assert!(tracker.is_empty());
+
+        // Cancel emits ACTION_CANCEL and clears state.
+        assert!(tracker.pointer_down(300, 1, 2).is_some());
+        let cancelled = tracker.cancel_all().expect("cancel frame");
+        assert_eq!(cancelled.action, TouchAction::Cancel as u32);
+        assert!(tracker.is_empty());
+        assert!(tracker.cancel_all().is_none());
+    }
+
+    #[test]
+    fn touch_scroll_tracker_distinguishes_tap_and_vertical_drag() {
+        let mut scroller = TouchScrollTracker::new(8.0, 48.0);
+        assert!(scroller.down(7, 100.0, 200.0));
+        assert!(!scroller.down(8, 120.0, 220.0));
+        assert_eq!(scroller.update(7, 102.0, 204.0), TouchScrollUpdate::Pending);
+        assert_eq!(scroller.up(7), TouchScrollEnd::Tap);
+
+        assert!(scroller.down(9, 100.0, 200.0));
+        assert_eq!(
+            scroller.update(9, 101.0, 152.0),
+            TouchScrollUpdate::ScrollLines(-1.0)
+        );
+        assert_eq!(
+            scroller.update(9, 101.0, 128.0),
+            TouchScrollUpdate::ScrollLines(-0.5)
+        );
+        assert_eq!(scroller.up(9), TouchScrollEnd::Scrolled);
+        assert_eq!(scroller.up(9), TouchScrollEnd::Ignored);
+
+        assert!(scroller.down(10, 100.0, 200.0));
+        assert_eq!(
+            scroller.update(10, 120.0, 202.0),
+            TouchScrollUpdate::Horizontal
+        );
+        scroller.cancel(Some(10));
+        assert_eq!(scroller.up(10), TouchScrollEnd::Ignored);
     }
 }

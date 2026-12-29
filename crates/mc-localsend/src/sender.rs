@@ -562,7 +562,7 @@ fn send_inner(
     let mut hashes: Vec<Option<String>> = vec![None; metas.len()];
     if create_checksums {
         for (index, meta) in metas.iter().enumerate() {
-            if cancel.is_cancelled() {
+            if !cancel.wait_if_paused() {
                 tracker.emit(true, |state| "cancelled".clone_into(&mut state.phase));
                 return (temp_files, tracker.state.clone());
             }
@@ -604,7 +604,7 @@ fn send_inner(
 
     let session: Value;
     loop {
-        if cancel.is_cancelled() {
+        if !cancel.wait_if_paused() {
             tracker.emit(true, |state| "cancelled".clone_into(&mut state.phase));
             return (temp_files, tracker.state.clone());
         }
@@ -735,7 +735,7 @@ fn send_inner(
             .stack_size(512 * 1024)
             .spawn(move || {
                 loop {
-                    if cancel.is_cancelled()
+                    if !cancel.wait_if_paused()
                         || failure
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)

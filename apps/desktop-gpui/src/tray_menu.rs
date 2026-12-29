@@ -12,42 +12,63 @@ use gpui::{
 use crate::app::RootView;
 use crate::ui::{self, argb};
 
-/// The compact tray context menu is shown at 60% of its original design size.
-fn menu_px(value: f32) -> gpui::Pixels {
-    px(value * crate::tray::FLYOUT_SCALE)
-}
-
 fn tray_menu_item(
     id: &'static str,
     icon_path: &'static str,
     label: &'static str,
+    detail: Option<String>,
     colour: u32,
     p: &ui::Palette,
     on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut App) + 'static,
 ) -> gpui::AnyElement {
     let hover = p.bg_tertiary;
+    let label = match detail {
+        Some(detail) => div()
+            .flex_1()
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .line_height(px(20.))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child(label),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .line_height(px(16.))
+                    .text_color(argb(p.muted()))
+                    .child(detail),
+            )
+            .into_any_element(),
+        None => div()
+            .flex_1()
+            .min_w(px(0.))
+            .whitespace_nowrap()
+            .child(label)
+            .into_any_element(),
+    };
     div()
         .id(id)
         .debug_selector(move || id.to_string())
         .w_full()
-        .h(menu_px(38.))
-        .px(menu_px(10.))
-        .rounded(menu_px(7.))
+        .h(px(38.))
+        .px(px(10.))
+        .rounded(px(7.))
         .flex()
         .flex_row()
         .items_center()
-        .gap(menu_px(10.))
+        .gap(px(10.))
         .cursor_pointer()
-        .text_size(menu_px(14.))
-        .line_height(menu_px(20.))
+        .text_size(px(14.))
+        .line_height(px(20.))
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(argb(colour))
         .hover(move |style| style.bg(argb(hover)))
-        .child(ui::lab::svg_icon(
-            icon_path,
-            17. * crate::tray::FLYOUT_SCALE,
-            colour,
-        ))
+        .child(ui::lab::svg_icon(icon_path, 17., colour))
         .child(label)
         .on_click(on_click)
         .into_any_element()
@@ -71,29 +92,19 @@ pub(crate) fn render_compact_menu(
         } else {
             "刷新设备"
         },
+        snapshot.refresh_text.clone(),
         p.text,
         &p,
         move |_, _, app| {
             refresh_root.update(app, |root, cx| root.tray_refresh(cx));
         },
     );
-    let refresh_result = snapshot.refresh_text.map(|text| {
-        div()
-            .id("tray-menu-refresh-result")
-            .debug_selector(|| "tray-menu-refresh-result".into())
-            .w_full()
-            .px(menu_px(10.))
-            .text_size(menu_px(12.))
-            .line_height(menu_px(16.))
-            .text_color(argb(p.muted()))
-            .child(text)
-            .into_any_element()
-    });
     let open_root = root.clone();
     let open_main = tray_menu_item(
         "tray-menu-open",
         "icons/lab-home.svg",
         "打开主菜单",
+        None,
         p.text,
         &p,
         move |_, _, app| {
@@ -105,6 +116,7 @@ pub(crate) fn render_compact_menu(
         "tray-menu-quit",
         "icons/power-regular.svg",
         "退出",
+        None,
         p.text,
         &p,
         |_, _, cx| {
@@ -127,38 +139,34 @@ pub(crate) fn render_compact_menu(
         .size_full()
         .flex()
         .flex_col()
-        .gap(menu_px(4.))
-        .p(menu_px(8.))
-        .rounded(menu_px(crate::tray::COMPACT_FLYOUT_RADIUS))
+        .gap(px(4.))
+        .p(px(8.))
+        .rounded(px(crate::tray::COMPACT_FLYOUT_RADIUS))
         .bg(argb(p.card_fill()))
-        .border(menu_px(1.))
+        .border(px(1.))
         .border_color(argb(p.design_stroke()))
         .text_color(argb(p.text))
         .child(
             div()
                 .w_full()
-                .h(menu_px(28.))
-                .px(menu_px(6.))
+                .h(px(28.))
+                .px(px(6.))
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(menu_px(8.))
-                .child(ui::brand_logo(
-                    "tray-menu-brand",
-                    22.0 * crate::tray::FLYOUT_SCALE,
-                ))
+                .gap(px(8.))
+                .child(ui::brand_logo("tray-menu-brand", 22.0))
                 .child(
                     div()
-                        .text_size(menu_px(14.))
-                        .line_height(menu_px(20.))
+                        .text_size(px(14.))
+                        .line_height(px(20.))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .child("MILocalConnect"),
                 ),
         )
-        .child(div().w_full().h(menu_px(1.)).bg(argb(p.divider)))
+        .child(div().w_full().h(px(1.)).bg(argb(p.divider)))
         .child(open_main)
         .child(refresh)
-        .children(refresh_result)
         .child(quit)
         .into_any_element()
 }

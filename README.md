@@ -124,7 +124,7 @@
 | --- | --- | --- |
 | Windows 11 | x86_64 | `MILocalConnect-<version>-windows-x86_64.zip` |
 
-Release 同时提供 `SHA256SUMS.txt`，用于校验压缩包。当前版本为 **v1.1.3**，发布说明见 [CHANGELOG.md](CHANGELOG.md)。
+Release 同时提供 `SHA256SUMS.txt`，用于校验产物。当前版本为 **v1.2.4**，发布说明见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 平台与构建
 
@@ -155,7 +155,7 @@ powershell -ExecutionPolicy Bypass -File gate.ps1
 
 **GitHub Actions**：
 
-- [`.github/workflows/release.yml`](.github/workflows/release.yml) 在推送 `v*` 标签或手动 `workflow_dispatch` 时运行，校验版本与根 `Cargo.toml`、`apps/desktop-gpui/Cargo.toml` 一致；在 `windows-latest` 上执行 Release 构建、产物校验、打包与离屏截图冒烟（17 张界面截图），产物为 `MILocalConnect-<version>-windows-x86_64.zip` 与校验文件。
+- [`.github/workflows/release.yml`](.github/workflows/release.yml) 在推送 `v*` 标签或手动 `workflow_dispatch` 时运行，校验版本与根 `Cargo.toml`、`apps/desktop-gpui/Cargo.toml` 一致；在 `windows-latest` 上执行 Release 构建、产物校验、打包与离屏截图冒烟（18 张界面截图），产物为 `MILocalConnect-<version>-windows-x86_64.zip` 与校验文件。
 - Release 说明统一取自 [CHANGELOG.md](CHANGELOG.md) 中对应版本的章节（由 `taiki-e/create-gh-release-action` 解析）；手动触发只上传工作流 artifact，不创建 Release。
 - 格式化、Clippy、Rust / Windows 无头测试与结构门禁保留在本地 `gate.ps1` / `scripts/check-structure.sh`，不随每次推送或标签发布自动运行。
 

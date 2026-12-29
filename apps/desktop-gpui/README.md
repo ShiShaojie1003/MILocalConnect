@@ -2,24 +2,21 @@
 
 纯 Rust 的 Windows 11 托盘应用，界面基于上游 `gpui 0.3` / `gpui_platform 0.3`。它在进程内直接驱动 `crates/*` 的共享协议栈：接收服务、扫码登录、剪贴板/通知、投屏与相机都在同一进程内运行，没有 WebView、XAML、子进程或命令行窗口。功能清单与平台差异见 [Windows 客户端文档](../../docs/windows-port.md)。
 
-## 与 macOS 版的对应关系
+## 平台实现
 
-| macOS（SwiftUI + `mc-ffi`） | Windows（GPUI 壳） |
-| --- | --- |
-| 菜单栏图标、弹出面板、Dock 窗口管理 | Win32 托盘图标、右下角悬浮面板、独立投屏/相机窗口 |
-| `NSPasteboard` 剪贴板与系统通知 | `clipboard-win` 剪贴板后端与 WinRT Toast |
-| VideoToolbox / Core Audio | Media Foundation 解码；主投屏经 D3D11 VideoProcessor 直出穿透覆盖窗口，音频经 `waveOut` 播放 |
-| CoreBluetooth | WinRT `BluetoothLEAdvertisementWatcher` 解析 `FC66` 广播；解析规则来自共享 `mc-ble` |
-| launchd 自启 | 设置页写 `HKCU\...\Run\MILocalConnect`（与 `mcl install` 同一值） |
-| Touch ID 跨端解锁 / OBS 直推 | Windows Hello（CNG RSA-2048 + `UserConsentVerifier`）/ 本地 HTTP MPEG-TS 流 |
+- 界面与托盘：Win32 托盘图标、右下角悬浮面板、独立投屏/相机窗口；GPUI 自绘 Win11 Fluent 控件。
+- 剪贴板与通知：`clipboard-win` 剪贴板后端；本机 Fluent 通知中心汇集传输授权、实时进度与可点击历史，提示样式可选 Fluent 提示条、Windows Toast 或仅记录；文件接收可在设置中要求逐次确认。
+- 媒体：Media Foundation 解码；主投屏经 D3D11 VideoProcessor 直出穿透覆盖窗口，音频经 `waveOut` 播放。
+- 发现与解锁：WinRT `BluetoothLEAdvertisementWatcher` 解析 `FC66` 广播；Windows Hello（CNG RSA-2048 + `UserConsentVerifier`）与本地 HTTP MPEG-TS 流。
+- 自启：设置页写 `HKCU\...\Run\MILocalConnect`（与 `mcl install` 同一值）。
 
 ## 代码入口
 
 - `src/main.rs`：单实例互斥、`AppUserModelID`、托盘常驻；隐藏的 `RootView` 面板与快传小窗在这里创建。支持 `--screenshot <dir>` 离屏截图模式。
-- `src/app.rs`：`RootView` 状态、分页（互传 / 剪贴板 / 账号 / 设置）、服务事件轮询、通知/验证码展示与空闲工作集回收。
+- `src/app.rs`：`RootView` 状态、分页（概览 / 设备雷达 / 文件传输 / 剪贴板 / 通知 / 妙享桌面 / 手机相机 / 设置）、服务事件轮询、本机通知中心与空闲工作集回收；设置的「隐私」子页管理通知偏好、提示音、传输授权和上报设备身份。
 - `src/service.rs`、`src/login.rs`：后台接收/发现线程与进程内 Passport 扫码登录。
-- `src/mirror/`、`src/camera/`：Media Foundation 解码与 D3D11 直出、覆盖窗口（`overlay.rs`）、音频、输入映射、独立应用选择器和诊断日志。
-- `src/tray.rs`、`src/tray_panel.rs`、`src/drop_shelf.rs`、`src/drag_hotzone.rs`、`src/ui.rs`、`src/appearance.rs`、`src/input.rs`：Win32 托盘、托盘右键面板（小米互传 / LocalSend 双协议设备雷达、已连接小米设备、最近剪贴板、主页/设置/退出）、悬浮岛（暂存文件、选择设备、真实进度与结果）、悬浮岛拖放热区、自绘组件与浅深主题、IME 文本输入。
+- `src/mirror/`、`src/camera/`：Media Foundation 解码与 D3D11 直出、覆盖窗口（`overlay.rs`）、音频、输入映射、独立应用选择器与启动提示（`launch_prompt.rs`）、投屏窗口直接触摸（`touch.rs`）和诊断日志。
+- `src/tray.rs`、`src/tray_panel.rs`、`src/touch.rs`、`src/drop_shelf.rs`、`src/drag_hotzone.rs`、`src/ui.rs`、`src/appearance.rs`、`src/input.rs`：Win32 托盘、托盘右键面板（小米互传 / LocalSend 双协议设备雷达、已连接小米设备、最近剪贴板、主页/设置/退出）、面板触摸滚动、悬浮岛（暂存文件、选择设备、真实进度与结果）、悬浮岛拖放热区、自绘组件与浅深主题、IME 文本输入。
 - `src/settings.rs`、`src/logger.rs`、`src/update.rs`、`src/autostart.rs`、`src/trust.rs`、`src/ble.rs`：设置持久化、2 MiB 轮转日志、更新检查、登录项、Windows Hello 与 BLE 扫描。
 
 ## 界面规范（WinUI 3 / Fluent 2）
@@ -90,7 +87,7 @@ cargo test --locked --features headless-tests
 C:\mcl-target\release\MILocalConnect.exe --screenshot pic
 ```
 
-会在目录中生成 17 张图：主窗口 7 个页面 `windows-{overview,radar,transfers,clipboard,notifications,desktop,camera}.png`、设置 6 个子页 `windows-settings-{general,protocol,account,diagnostics,receive,about}.png`，以及 `windows-tray.png`、`windows-shelf.png`、`windows-shelf-picker.png`、`windows-shelf-sending.png`。托盘面板与悬浮岛同样在离屏位置渲染并捕获。
+会在目录中生成 18 张图：主窗口 7 个页面 `windows-{overview,radar,transfers,clipboard,notifications,desktop,camera}.png`、设置 7 个子页 `windows-settings-{general,protocol,privacy,account,diagnostics,receive,about}.png`，以及 `windows-tray.png`、`windows-shelf.png`、`windows-shelf-picker.png`、`windows-shelf-sending.png`。托盘面板与悬浮岛同样在离屏位置渲染并捕获。
 
 ## 首次联网放行与运行数据
 

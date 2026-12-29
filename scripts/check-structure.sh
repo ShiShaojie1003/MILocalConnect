@@ -27,13 +27,4 @@ check_suppressions 'clippy::too_many_arguments' 11 \
 check_suppressions 'clippy::struct_excessive_bools' 7 \
   'clippy::struct_excessive_bools suppressions'
 
-if ! cmp -s \
-  crates/mc-ffi/include/mc_ffi.h \
-  macos/MILocalConnect/Sources/CMILocalConnectFFI/include/mc_ffi.h; then
-  echo "the two mc_ffi.h copies have drifted; update both platform headers" >&2
-  failed=1
-else
-  echo "mc_ffi.h copies are identical"
-fi
-
 exit "$failed"

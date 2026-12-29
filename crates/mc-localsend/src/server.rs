@@ -244,6 +244,7 @@ struct ServerShared {
     idle_timeout: Duration,
     retention: Duration,
     stop: AtomicBool,
+    paused: AtomicBool,
     port: u16,
     active_connections: Arc<AtomicUsize>,
 }
@@ -415,6 +416,7 @@ impl Server {
             idle_timeout: options.idle_timeout,
             retention: options.retention,
             stop: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
             port: actual_port,
             active_connections: Arc::new(AtomicUsize::new(0)),
         });
@@ -494,6 +496,11 @@ impl Drop for Server {
 }
 
 impl ServerControl {
+    /// Pauses or resumes body reads for the active incoming transfer.
+    pub fn set_paused(&self, paused: bool) {
+        self.shared.paused.store(paused, Ordering::SeqCst);
+    }
+
     /// Delivers the user's decision for a pending session.
     #[must_use]
     pub fn decide(&self, session_id: &str, accept: bool) -> bool {
@@ -1202,6 +1209,35 @@ fn handle_upload(shared: &Arc<ServerShared>, ctx: &mut RequestCtx) -> Response {
         let mut out = std::fs::File::create(&temp_path)?;
         let mut buffer = vec![0_u8; 64 * 1024];
         loop {
+            while shared.paused.load(Ordering::SeqCst) {
+                if shared.stop.load(Ordering::SeqCst) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "receiver stopped",
+                    ));
+                }
+                let active = {
+                    let mut state = shared
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.session.as_mut().is_some_and(|session| {
+                        if session.id == session_id && session.state == SessionState::Active {
+                            session.idle_deadline = Instant::now() + shared.idle_timeout;
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                };
+                if !active {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "session ended",
+                    ));
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
             let read = ctx.read_body_chunk(&mut buffer)?;
             if read == 0 {
                 break;

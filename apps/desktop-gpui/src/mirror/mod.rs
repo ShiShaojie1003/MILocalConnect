@@ -5,8 +5,10 @@
 pub mod audio;
 pub mod decoder;
 pub(crate) mod diag;
+pub mod launch_prompt;
 pub(crate) mod overlay;
 pub mod picker;
+pub(crate) mod touch;
 pub mod view;
 
 use std::sync::atomic::AtomicIsize;
@@ -64,6 +66,8 @@ pub struct AppHostStatus {
     pub locked: bool,
     /// Windows Hello / phone unlock is in progress.
     pub authenticating: bool,
+    /// Whether this PC is already bound as a trusted unlock device.
+    pub bound: bool,
     /// Latest human-readable lock/trust message from the phone.
     pub message: String,
     /// Set once the primary mirror session stops.
@@ -95,11 +99,13 @@ fn fold_app_host_events(
             MirrorStateEvent::TrustStatus {
                 locked,
                 authenticating,
+                bound,
                 message,
                 ..
             } => {
                 status.locked = locked;
                 status.authenticating = authenticating;
+                status.bound = bound;
                 status.message = message;
             }
             MirrorStateEvent::TrustAuthRequest {

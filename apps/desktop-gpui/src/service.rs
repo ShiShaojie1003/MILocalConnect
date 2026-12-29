@@ -36,6 +36,23 @@ pub enum ServiceEvent {
     Stopped,
     /// The receiver loop returned an error before exiting.
     WorkerError(String),
+    /// Live progress and transfer speed update for an active file receive or send.
+    FileTransferProgress(mc_core::file_notification::TransferProgress),
+    /// An incoming file offer requires explicit approval on this computer.
+    FileTransferApprovalRequested {
+        /// Correlation ID to pass back when accepting or rejecting the offer.
+        offer_id: u64,
+        /// Sender peer short device ID.
+        peer_did: String,
+        /// Sender display name from the offer (may be empty).
+        sender_name: String,
+        /// File count in the offer.
+        file_count: usize,
+        /// Combined size in bytes.
+        total_bytes: u64,
+        /// Human-readable file summary.
+        summary: String,
+    },
     /// A file was published to the inbox.
     FileReceived {
         /// Published full file path on disk.
@@ -51,6 +68,10 @@ pub enum ServiceEvent {
         did: String,
         /// Whether the peer shares the signed-in Xiaomi account.
         same_account: bool,
+        /// Peer address (`ip:port`) reported by the receiver.
+        addr: String,
+        /// Optional device type from the peer's Hello frame.
+        device_type: Option<u8>,
     },
     /// A peer's primary link closed.
     PeerDisconnected {
@@ -224,6 +245,8 @@ pub struct Service {
     discovery_busy: Arc<AtomicBool>,
     /// Set while an outbound send is running.
     send_busy: Arc<AtomicBool>,
+    /// Cooperative pause flag for the current outbound Xiaomi send.
+    send_pause: Arc<AtomicBool>,
     /// The next discovery round replaces the visible snapshot instead of
     /// retaining recently seen peers (manual refresh button).
     strict_discovery: bool,
@@ -294,6 +317,24 @@ fn peer_is_local(ip: &str, local_ips: &[IpAddr]) -> bool {
         .is_ok_and(|address| address.is_loopback() || local_ips.contains(&address))
 }
 
+/// Parameters required to start the in-process native Lyra receiver.
+pub struct ServiceStartConfig<'a> {
+    /// Device display name advertised to nearby Xiaomi peers.
+    pub name: &'a str,
+    /// Directory where received files are saved.
+    pub inbox: PathBuf,
+    /// Whether the cross-device clipboard channel is enabled.
+    pub clipboard: bool,
+    /// UDP port to bind (`0` selects an ephemeral port).
+    pub port: u16,
+    /// Whether lock-screen phone notification sync is enabled.
+    pub notification_sync: bool,
+    /// Whether to load the enrolled Xiaomi account certificate bundle.
+    pub use_account: bool,
+    /// Whether all Xiaomi devices on the LAN may discover this PC (`false` = same-account only).
+    pub discoverable_by_everyone: bool,
+}
+
 impl Service {
     /// Builds a stopped service handle.
     #[must_use]
@@ -310,6 +351,7 @@ impl Service {
             started_at: Instant::now(),
             discovery_busy: Arc::new(AtomicBool::new(false)),
             send_busy: Arc::new(AtomicBool::new(false)),
+            send_pause: Arc::new(AtomicBool::new(false)),
             strict_discovery: false,
             commands: None,
             listen_port: Arc::new(AtomicU16::new(0)),
@@ -363,15 +405,16 @@ impl Service {
     ///
     /// Returns `Ok(true)` when a new worker was spawned, `Ok(false)` when one
     /// is already running, or an error when the identity or thread setup fails.
-    pub fn start(
-        &mut self,
-        name: &str,
-        inbox: PathBuf,
-        clipboard: bool,
-        port: u16,
-        notification_sync: bool,
-        use_account: bool,
-    ) -> Result<bool, String> {
+    pub fn start(&mut self, config: ServiceStartConfig<'_>) -> Result<bool, String> {
+        let ServiceStartConfig {
+            name,
+            inbox,
+            clipboard,
+            port,
+            notification_sync,
+            use_account,
+            discoverable_by_everyone,
+        } = config;
         self.reap_finished_worker();
         if self.is_running() {
             return Ok(false);
@@ -439,6 +482,7 @@ impl Service {
                     auto_accept: true,
                     clipboard,
                     external_clipboard: false,
+                    discoverable_by_everyone,
                     notification_sync,
                     identity_bundle: bundle,
                 };
@@ -510,6 +554,35 @@ impl Service {
     /// the running receiver.
     pub fn set_inbox_dir(&self, dir: PathBuf) -> bool {
         self.send_command(ServiceCommand::SetInboxDir(dir))
+    }
+
+    /// Toggles whether incoming file offers require explicit user approval.
+    pub fn set_transfer_approval(&self, require_approval: bool) -> bool {
+        self.send_command(ServiceCommand::SetTransferApproval { require_approval })
+    }
+
+    /// Accepts or rejects a pending incoming file transfer offer.
+    pub fn respond_file_offer(&self, offer_id: u64, accept: bool) -> bool {
+        self.send_command(ServiceCommand::RespondFileOffer { offer_id, accept })
+    }
+
+    /// Adds a verified same-account peer IP to the receiver's mDNS unicast
+    /// allowlist when unrestricted discovery is disabled.
+    pub fn allow_peer_ip(&self, ip: IpAddr) -> bool {
+        self.send_command(ServiceCommand::AllowPeerIp(ip))
+    }
+
+    /// Evicts cached and live endpoints for `did` whose IP differs from the
+    /// freshly observed address (for example, after a DHCP change).
+    pub fn forget_stale_did_ip(&self, did: &str, observed_ip: &str) {
+        if let Ok(mut guard) = self.peer_snapshot.lock() {
+            guard.forget_did_if_ip_differs(did, observed_ip);
+        }
+        let cache_path = native_send::default_peer_cache_path();
+        let mut cached = native_send::load_cached_peers(&cache_path);
+        if mc_core::peers::prune_stale_did_ip(&mut cached, did, observed_ip) > 0 {
+            let _ = native_send::write_cached_peers(&cache_path, &cached);
+        }
     }
 
     /// Toggles lock-screen notification sync on the running receiver without
@@ -905,6 +978,8 @@ impl Service {
         let request_id = self.next_send_id;
         let events = Arc::clone(&self.events);
         let busy = Arc::clone(&self.send_busy);
+        let pause = Arc::clone(&self.send_pause);
+        pause.store(false, Ordering::SeqCst);
         let bundle = if self.use_account {
             mc_identity::cloud_cert::IdentityCertBundle::load(
                 &mc_identity::cloud_cert::IdentityCertBundle::default_path(),
@@ -927,7 +1002,27 @@ impl Service {
                     timeout: std::time::Duration::from_secs(120),
                     identity_bundle: bundle,
                 };
-                let outcome = native_send::send_files(&options);
+                let send_id = format!("tx-{request_id}");
+                let outcome = native_send::send_files_with_progress_gated(
+                    &options,
+                    Some(pause),
+                    |filename, transferred, total, rate| {
+                        queue_event(
+                            &events,
+                            None,
+                            ServiceEvent::FileTransferProgress(
+                                mc_core::file_notification::TransferProgress::new(
+                                    send_id.clone(),
+                                    mc_core::file_notification::TransferDirection::Send,
+                                    filename,
+                                    transferred,
+                                    total,
+                                    rate,
+                                ),
+                            ),
+                        );
+                    },
+                );
                 match outcome {
                     Ok(report) => queue_event(
                         &events,
@@ -961,6 +1056,11 @@ impl Service {
     #[must_use]
     pub fn is_busy(&self) -> bool {
         self.send_busy.load(Ordering::SeqCst)
+    }
+
+    /// Pauses or resumes the current outbound Xiaomi transfer.
+    pub fn set_send_paused(&self, paused: bool) {
+        self.send_pause.store(paused, Ordering::SeqCst);
     }
 
     /// Takes every queued event.
@@ -1008,17 +1108,57 @@ fn map_event(event: NativeEvent) -> ServiceEvent {
         },
         NativeEvent::PeerConnected {
             peer_did,
+            peer_addr,
             same_account,
-            ..
+            device_type,
         } => ServiceEvent::PeerConnected {
             did: peer_did,
             same_account,
+            addr: peer_addr,
+            device_type,
         },
         NativeEvent::PeerDisconnected { peer_did } => {
             ServiceEvent::PeerDisconnected { did: peer_did }
         }
         NativeEvent::MeshSynced { peer_did } => ServiceEvent::MeshSynced { did: peer_did },
         NativeEvent::ClipboardFailed { error } => ServiceEvent::ClipboardFailed { error },
+        NativeEvent::FileTransferProgress {
+            transfer_id,
+            direction,
+            filename,
+            transferred_bytes,
+            total_bytes,
+            bytes_per_sec,
+        } => {
+            let dir = if direction == "send" {
+                mc_core::file_notification::TransferDirection::Send
+            } else {
+                mc_core::file_notification::TransferDirection::Receive
+            };
+            ServiceEvent::FileTransferProgress(mc_core::file_notification::TransferProgress::new(
+                transfer_id,
+                dir,
+                filename,
+                transferred_bytes,
+                total_bytes,
+                bytes_per_sec,
+            ))
+        }
+        NativeEvent::FileTransferApprovalRequested {
+            offer_id,
+            peer_did,
+            sender_name,
+            file_count,
+            total_bytes,
+            summary,
+        } => ServiceEvent::FileTransferApprovalRequested {
+            offer_id,
+            peer_did,
+            sender_name,
+            file_count,
+            total_bytes,
+            summary,
+        },
         NativeEvent::FileReceived {
             path,
             filename,
