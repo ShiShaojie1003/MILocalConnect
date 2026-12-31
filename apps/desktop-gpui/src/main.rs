@@ -19,6 +19,7 @@ mod drop_shelf;
 mod input;
 mod localsend;
 mod logger;
+mod local_clients;
 mod login;
 mod mirror;
 mod notification_toast;

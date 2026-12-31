@@ -11,9 +11,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 1.2.4)"
+        description: "Release version (e.g. 1.2.5)"
         required: false
-        default: "1.2.4"
+        default: "1.2.5"
         type: string
 
 concurrency:
@@ -46,7 +46,7 @@ jobs:
             $raw = $env:GITHUB_REF_NAME
           } else {
             $raw = '${{ inputs.version }}'
-            if (-not $raw) { $raw = '1.2.4' }
+            if (-not $raw) { $raw = '1.2.5' }
           }
           $version = $raw.TrimStart('v', 'V')
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
@@ -94,6 +94,15 @@ jobs:
           Set-Content -LiteralPath (Join-Path "dist" "$assetName.sha256") -Value "$hash  $assetName" -Encoding ascii
           Write-Host "exe bytes: $($info.Length)"
           Write-Host "sha256: $hash"
+
+      - name: Build installer (NSIS)
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            choco install nsis -y --no-progress
+            Add-Content -Path $env:GITHUB_PATH -Value "C:\Program Files (x86)\NSIS"
+          }
+          powershell -NoProfile -ExecutionPolicy Bypass -File installer/build-installer.ps1 -Version "${{ steps.meta.outputs.version }}"
 
       - name: Screenshot smoke test and memory sample
         id: smoke

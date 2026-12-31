@@ -6,6 +6,21 @@ MILocalConnect（原 MiConnectLite）的版本变更记录。格式参考 [Keep 
 
 > 项目已更名为 MILocalConnect，仓库迁移至 [ShiShaojie1003/MILocalConnect](https://github.com/ShiShaojie1003/MILocalConnect)。以下 0.2.1 及更早版本的发布说明、资产文件与下载链接保留原样，指向历史仓库 [CakeAL/mi-connect-lite](https://github.com/CakeAL/mi-connect-lite)。
 
+## [1.2.5] - 2026-12-31
+
+### Changed
+
+- **概览页**：移除顶部「本机互联 · 让设备，自然连接。」整个板块；原「查看附近设备」「发送文件」按钮分别以图标移到设备雷达卡片与已连接设备卡片右上角；右侧卡片更名为「已连接设备」，并在已连接的小米设备下方展示在线的 LocalSend 协议设备。
+- **文件传输 · 快速发送**：拆分为「小米互传」和「LocalSend」两部分，各自提供拖拽/选择文件区域与对应协议附近的设备发送按钮；拖入文件后统一暂存，由用户在目标协议下选择设备发送。
+- **安装版**：新增 NSIS 安装包 `MILocalConnect-1.2.5-windows-x86_64-setup.exe`，按当前用户安装到 `%LOCALAPPDATA%\Programs\MILocalConnect`，创建开始菜单快捷方式与卸载项，并预注册应用图标。
+
+### Fixed
+
+- **与 Smooth 桌面壳兼容**：Smooth（`fursonek/smooth`）会把全屏/任务栏覆盖窗口保持置顶并在前台切换时重新抬高，导致右下角的悬浮岛被遮挡、拖拽热区失效、位置编辑预览不可见。现在会在检测到 SmoothShell 覆盖窗口位于上方时立即重新置顶悬浮岛、拖拽热区与通知浮窗，使拖入文件与位置设置恢复正常。
+- **悬浮岛位置遮挡**：拖拽热区不再常驻显示，仅在检测到按住左键拖动并进入悬浮岛位置时临时显示，空闲时隐藏并让出鼠标命中；修复悬浮岛隐藏后原位置无法点击、鼠标经过显示忙碌图标的问题。
+- **QQ / 微信通知同步互斥**：每 2 秒检测本机是否运行桌面版 QQ、微信（含 `Weixin.exe`）；检测到后自动从手机通知同步订阅中移除 `com.tencent.mobileqq` / `com.tencent.mm` 并丢弃对应手机通知，退出桌面客户端后自动恢复，通知页显示当前暂停状态。
+- **通知图标**：`AppUserModelId` 的 `IconUri` 改为写入真实的 PNG 图标文件（`%APPDATA%\MILocalConnect\icon.png`），不再指向 `.exe`；修复 Windows 通知与 Smooth 通知中图标缺失或与当前应用不符的问题。
+
 ## [1.2.4] - 2026-12-29
 
 ### Changed

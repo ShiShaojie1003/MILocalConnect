@@ -122,9 +122,10 @@
 
 | 系统 | 架构 | Release 资产 |
 | --- | --- | --- |
-| Windows 11 | x86_64 | `MILocalConnect-<version>-windows-x86_64.zip` |
+| Windows 11 | x86_64 | `MILocalConnect-<version>-windows-x86_64-setup.exe`（安装版） |
+| Windows 11 | x86_64 | `MILocalConnect-<version>-windows-x86_64.exe`（便携版） |
 
-Release 同时提供 `SHA256SUMS.txt`，用于校验产物。当前版本为 **v1.2.4**，发布说明见 [CHANGELOG.md](CHANGELOG.md)。
+安装版按当前用户安装到 `%LOCALAPPDATA%\Programs\MILocalConnect`，创建开始菜单快捷方式与卸载项，无需管理员权限。Release 同时提供 `SHA256SUMS.txt`，用于校验产物。当前版本为 **v1.2.5**，发布说明见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 平台与构建
 

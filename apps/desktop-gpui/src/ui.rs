@@ -2685,8 +2685,8 @@ pub mod lab {
     };
     use gpui::{
         AnyElement, ClickEvent, FontWeight as Weight, InteractiveElement, IntoElement,
-        ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
-        linear_color_stop, linear_gradient, px, relative,
+        ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+        relative,
     };
 
     /// Soft ambient shadow used by floating cards, nodes and the island.
@@ -3224,30 +3224,16 @@ pub mod lab {
             .into_any_element()
     }
 
-    /// The soft hero card with a diagonal gradient (`soft` → `solid`).
-    pub fn hero(p: &Palette, children: impl IntoIterator<Item = impl IntoElement>) -> AnyElement {
-        div()
-            .debug_selector(|| "lab-hero".into())
-            .w_full()
-            .p(px(24.))
-            .rounded(px(14.))
-            .border_1()
-            .border_color(argb(p.design_stroke()))
-            .bg(linear_gradient(
-                115.,
-                linear_color_stop(argb(p.bg_tertiary), 0.),
-                linear_color_stop(argb(p.card_fill()), 1.),
-            ))
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .children(children)
-            .into_any_element()
-    }
-
     /// The dashed quick-send drop zone from the reference, shared by the
     /// transfers page and (compactly) by the island.
+    ///
+    /// `id`, `hover_key` and `drag_key` must be distinct per page so the two
+    /// protocol zones on the transfers page keep independent hovers and
+    /// animation ids.
     pub fn drop_zone(
+        id: &'static str,
+        hover_key: &'static str,
+        drag_key: &'static str,
         hover: &HoverFlag,
         drag_over: &HoverFlag,
         p: &Palette,
@@ -3255,8 +3241,8 @@ pub mod lab {
     ) -> AnyElement {
         let accent_tint = |alpha: u32| (p.accent & 0x00FF_FFFF) | (alpha << 24);
         div()
-            .id("drop-zone")
-            .debug_selector(|| "drop-zone".into())
+            .id(id)
+            .debug_selector(move || id.into())
             .relative()
             .w_full()
             .rounded(px(12.))
@@ -3272,14 +3258,14 @@ pub mod lab {
                     .border_color(argb(p.accent)),
             )
             .child(fade_layer(
-                "drop-zone-hover",
+                hover_key,
                 hover,
                 accent_tint(0x0F),
                 None,
                 12.,
             ))
             .child(fade_layer(
-                "drop-zone-drag",
+                drag_key,
                 drag_over,
                 accent_tint(0x22),
                 None,

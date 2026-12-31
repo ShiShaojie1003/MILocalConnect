@@ -291,6 +291,13 @@ pub enum ServiceCommand {
     /// directory, unsubscribing removed packages
     /// and re-subscribing the updated list on any synced mesh link.
     ReloadNotificationConfig,
+    /// Excludes packages whose desktop client is signed in on this computer
+    /// (for example phone QQ/WeChat when the desktop QQ/WeChat client is
+    /// running) from notification sync. Passing an empty list clears them.
+    SetSuppressedNotificationPackages {
+        /// Android package names to suppress.
+        packages: Vec<String>,
+    },
     /// Updates the destination directory used for incoming file transfers
     /// without restarting the receiver or dropping active peers.
     SetInboxDir(PathBuf),
@@ -334,6 +341,9 @@ struct NotificationRuntimeState {
     dedup: NotificationDeduplicator,
     next_subscribe_at: Option<Instant>,
     retry_attempts: u8,
+    /// Android packages temporarily withheld because their desktop client is
+    /// signed in locally; never persisted to `notification-apps.json`.
+    suppressed: HashSet<String>,
 }
 
 impl NotificationRuntimeState {
@@ -351,11 +361,27 @@ impl NotificationRuntimeState {
             dedup: NotificationDeduplicator::default(),
             next_subscribe_at: None,
             retry_attempts: 0,
+            suppressed: HashSet::new(),
         };
         if enabled {
             let _ = runtime.reload_config();
         }
         runtime
+    }
+
+    /// Whether `package` is currently suppressed by a local desktop client.
+    fn is_suppressed(&self, package: &str) -> bool {
+        self.suppressed.contains(package.trim())
+    }
+
+    /// Enabled configured packages minus those withheld for local desktop
+    /// clients.
+    fn desired_enabled_packages(&self) -> Vec<String> {
+        self.config
+            .enabled_packages()
+            .into_iter()
+            .filter(|package| !self.is_suppressed(package))
+            .collect()
     }
 
     fn reload_config(&mut self) -> Result<(), String> {
@@ -811,6 +837,72 @@ fn process_command<P: Pasteboard>(
                 error_code,
             );
         }
+        ServiceCommand::SetSuppressedNotificationPackages { packages } => {
+            let next: HashSet<String> = packages
+                .into_iter()
+                .map(|package| package.trim().to_owned())
+                .filter(|package| is_valid_package_name(package))
+                .collect();
+            if next == notif_state.suppressed {
+                return;
+            }
+            let added: Vec<String> = next
+                .difference(&notif_state.suppressed)
+                .cloned()
+                .collect();
+            let removed: Vec<String> = notif_state
+                .suppressed
+                .difference(&next)
+                .cloned()
+                .collect();
+            notif_state.suppressed = next;
+            if !notif_state.enabled || (added.is_empty() && removed.is_empty()) {
+                return;
+            }
+            let mut any_synced = false;
+            let mut peer_did = String::new();
+            for session in links.values_mut() {
+                let synced = session
+                    .mesh
+                    .as_ref()
+                    .is_some_and(|m| m.synced && m.account_peer.is_some());
+                if synced {
+                    any_synced = true;
+                    peer_did.clone_from(&session.peer_did);
+                    let to_unsub: Vec<String> = {
+                        let mesh = session.mesh.as_mut().unwrap();
+                        let configured_or_active: Vec<String> = added
+                            .iter()
+                            .filter(|pkg| {
+                                notif_state.config.allows_package(pkg)
+                                    || mesh.subscription.packages.contains(pkg)
+                            })
+                            .cloned()
+                            .collect();
+                        mesh.app_query = None;
+                        mesh.notifications_denied = false;
+                        mesh.reactive_unsub_sent.clear();
+                        mesh.subscription = Subscription::default();
+                        configured_or_active
+                    };
+                    for batch in to_unsub.chunks(NOTIFICATION_BATCH) {
+                        let unsub = encode_unsubscribe_request(batch);
+                        let _ =
+                            session.send_notification_topic(socket, now, options.identity, &unsub);
+                    }
+                } else if let Some(mesh) = session.mesh.as_mut() {
+                    mesh.app_query = None;
+                    mesh.notifications_denied = false;
+                    mesh.subscription = Subscription::default();
+                    mesh.reactive_unsub_sent.clear();
+                }
+            }
+            if any_synced {
+                notif_state.state = NotificationSyncState::Subscribing;
+                notif_state.schedule_subscribe(Duration::from_millis(100));
+                notif_state.emit_state(&peer_did, on_event);
+            }
+        }
         ServiceCommand::SetNotificationSync { enabled } => {
             notif_state.enabled = enabled;
             if enabled {
@@ -868,7 +960,7 @@ fn process_command<P: Pasteboard>(
                         mesh.reactive_unsub_sent.clear();
                         let subscription = std::mem::take(&mut mesh.subscription);
                         let packages_to_unsub = if subscription.packages.is_empty() {
-                            notif_state.config.enabled_packages()
+                            notif_state.desired_enabled_packages()
                         } else {
                             subscription.packages
                         };
@@ -910,7 +1002,7 @@ fn process_command<P: Pasteboard>(
             if !notif_state.enabled {
                 return;
             }
-            let next_enabled = notif_state.config.enabled_packages();
+            let next_enabled = notif_state.desired_enabled_packages();
             let mut any_synced = false;
             let mut peer_did = String::new();
             for session in links.values_mut() {
@@ -1340,9 +1432,20 @@ fn run_receiver<P: Pasteboard>(
                         }
                         result => {
                             mesh.app_query = None;
-                            mesh.subscription.packages = result.unwrap_or_default();
+                            let mut resolved = result.unwrap_or_default();
+                            resolved.retain(|package| !notif_state.is_suppressed(package));
+                            mesh.subscription.packages = resolved;
                             if mesh.subscription.packages.is_empty() {
-                                missing_apps = true;
+                                if notif_state.desired_enabled_packages().is_empty()
+                                    && !notif_state.config.include_recent_apps
+                                {
+                                    notif_state.next_subscribe_at = None;
+                                    notif_state.state =
+                                        NotificationSyncState::Active { subscribed_count: 0 };
+                                    notif_state.emit_state(&session.peer_did, on_event);
+                                } else {
+                                    missing_apps = true;
+                                }
                                 continue;
                             }
                         }
@@ -2039,6 +2142,20 @@ fn handle_phone_notification<P: Pasteboard>(
     if !identity_ok {
         return;
     }
+    if notif_state.is_suppressed(&msg.package_name) {
+        let pkg = msg.package_name.trim();
+        println!("<= notifi_trans dropped suppressed desktop-client package");
+        if is_valid_package_name(pkg)
+            && mesh.reactive_unsub_sent.len() < MAX_REACTIVE_UNSUB
+            && mesh.reactive_unsub_sent.insert(pkg.to_owned())
+        {
+            pending_notif_payloads.push(encode_unsubscribe_request(&[pkg.to_owned()]));
+            println!(
+                "-> mesh 00150323 queued reactive notifi_trans un_sub for local desktop client"
+            );
+        }
+        return;
+    }
     if !is_package_allowed(
         &msg.package_name,
         &mesh.subscription.packages,
@@ -2117,7 +2234,7 @@ fn handle_notification_query(
     );
     if code == CODE_SUCCESS {
         let desired = if mesh.subscription.packages.is_empty() {
-            notif_state.config.enabled_packages()
+            notif_state.desired_enabled_packages()
         } else {
             mesh.subscription.packages.clone()
         };

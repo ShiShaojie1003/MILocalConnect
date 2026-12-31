@@ -597,6 +597,11 @@ impl Service {
     pub fn reload_notification_config(&self) -> bool {
         self.send_command(ServiceCommand::ReloadNotificationConfig)
     }
+    /// Updates the runtime set of phone packages withheld from notification
+    /// sync because their desktop client is signed in locally.
+    pub fn set_suppressed_notification_packages(&self, packages: Vec<String>) -> bool {
+        self.send_command(ServiceCommand::SetSuppressedNotificationPackages { packages })
+    }
 
     /// Returns a lightweight handle that outlives a receiver restart and
     /// shares the same event queue for UI-owned mirror sessions.

@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
-use windows::Win32::Foundation::{COLORREF, HWND, POINT};
+use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
 };
@@ -29,12 +29,14 @@ use windows::Win32::System::Ole::{
 };
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_NOTOPMOST, HWND_TOPMOST, LWA_ALPHA,
-    RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SetLayeredWindowAttributes, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowRect, HWND_TOPMOST,
+    IsWindowVisible, LWA_ALPHA, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SetLayeredWindowAttributes, SetWindowPos, ShowWindow,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 use windows::core::{PCWSTR, Ref, w};
 
@@ -51,6 +53,12 @@ static HOT_ACTIVE: AtomicBool = AtomicBool::new(false);
 static HOT_DROP: Mutex<Option<Vec<PathBuf>>> = Mutex::new(None);
 static HOT_HWND: AtomicIsize = AtomicIsize::new(0);
 static SHELF_VISIBLE: AtomicBool = AtomicBool::new(false);
+static BUTTON_WAS_DOWN: AtomicBool = AtomicBool::new(false);
+static DRAG_MOVED: AtomicBool = AtomicBool::new(false);
+static PRESS_X: AtomicIsize = AtomicIsize::new(0);
+static PRESS_Y: AtomicIsize = AtomicIsize::new(0);
+/// Pointer movement in physical pixels that separates a drag from a click.
+const DRAG_THRESHOLD_PX: isize = 4;
 static CONFIG: Mutex<DropShelfPlacement> = Mutex::new(DropShelfPlacement::Preset {
     position: DropShelfPosition::BottomRight,
     offset: default_drop_shelf_offset(),
@@ -97,31 +105,113 @@ pub(crate) fn configure(placement: DropShelfPlacement) {
     crate::tray::refresh_hotzone();
 }
 
-/// Keeps the invisible hot zone below the visible shelf so shelf clicks work;
-/// while the shelf is hidden it returns to the top of the z-order to catch the
-/// next file drag.
+/// Hides the idle hot zone whenever the shelf is shown so shelf clicks and
+/// hover work unobstructed. While the shelf is hidden the hot zone also stays
+/// hidden: [`tick_interaction`] exposes it only while a file drag is in
+/// progress, so the saved island position never blocks normal mouse input.
 pub(crate) fn set_shelf_visible(visible: bool) {
     SHELF_VISIBLE.store(visible, Ordering::SeqCst);
+    if !visible {
+        reset_press();
+        return;
+    }
+    reset_press();
+    let raw = HOT_HWND.load(Ordering::SeqCst);
+    if raw == 0 {
+        return;
+    }
+    hide_window(HWND(raw as *mut core::ffi::c_void));
+}
+
+/// Whether the left mouse button is currently down.
+fn left_button_down() -> bool {
+    let state = unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) };
+    (state as u16 & 0x8000) != 0
+}
+
+fn reset_press() {
+    BUTTON_WAS_DOWN.store(false, Ordering::SeqCst);
+    DRAG_MOVED.store(false, Ordering::SeqCst);
+}
+
+/// Hides the invisible drop window and clears any drag-over state.
+fn hide_window(hwnd: HWND) {
+    HOT_ACTIVE.store(false, Ordering::SeqCst);
+    if unsafe { IsWindowVisible(hwnd).as_bool() } {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
+fn cursor_in_window(hwnd: HWND, cursor: POINT) -> bool {
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok()
+        && cursor.x >= rect.left
+        && cursor.x < rect.right
+        && cursor.y >= rect.top
+        && cursor.y < rect.bottom
+}
+
+/// Tracks the pointer and only exposes the invisible OLE drop window while a
+/// left-button drag is over the saved island position.
+///
+/// Keeping the drop target hidden at rest is required because a layered,
+/// topmost drop window still participates in normal hit-testing: while idle it
+/// would swallow clicks around the island and show the app's busy cursor.
+/// During a drag the window becomes visible before OLE hit-tests the drop
+/// target, so `RegisterDragDrop` still receives `DragEnter`/`Drop`.
+pub(crate) fn tick_interaction() {
     let raw = HOT_HWND.load(Ordering::SeqCst);
     if raw == 0 {
         return;
     }
     let hwnd = HWND(raw as *mut core::ffi::c_void);
-    let after = if visible {
-        HWND_NOTOPMOST
-    } else {
-        HWND_TOPMOST
-    };
-    unsafe {
-        let _ = SetWindowPos(
-            hwnd,
-            Some(after),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-        );
+    if SHELF_VISIBLE.load(Ordering::SeqCst) {
+        reset_press();
+        hide_window(hwnd);
+        return;
+    }
+    let down = left_button_down();
+    let mut cursor = POINT::default();
+    let has_cursor = unsafe { GetCursorPos(&mut cursor) }.is_ok();
+    if !down || !has_cursor {
+        reset_press();
+        hide_window(hwnd);
+        return;
+    }
+    if !BUTTON_WAS_DOWN.swap(true, Ordering::SeqCst) {
+        PRESS_X.store(cursor.x as isize, Ordering::SeqCst);
+        PRESS_Y.store(cursor.y as isize, Ordering::SeqCst);
+        DRAG_MOVED.store(false, Ordering::SeqCst);
+    }
+    if !DRAG_MOVED.load(Ordering::SeqCst) {
+        let dx = cursor.x as isize - PRESS_X.load(Ordering::SeqCst);
+        let dy = cursor.y as isize - PRESS_Y.load(Ordering::SeqCst);
+        if dx * dx + dy * dy >= DRAG_THRESHOLD_PX * DRAG_THRESHOLD_PX {
+            DRAG_MOVED.store(true, Ordering::SeqCst);
+        }
+    }
+    let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+    let over = DRAG_MOVED.load(Ordering::SeqCst) && cursor_in_window(hwnd, cursor);
+    if over {
+        if !visible {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                );
+            }
+            crate::tray::keep_above_smooth_overlay(hwnd);
+        }
+    } else if visible && !HOT_ACTIVE.load(Ordering::SeqCst) {
+        hide_window(hwnd);
     }
 }
 
@@ -164,6 +254,26 @@ pub(crate) fn hot_rect(
     }
     .clamp(top, max_y);
     (x, y, hot_w, hot_h)
+}
+
+/// Re-asserts the hidden hot zone above Smooth's topmost shell overlay.
+///
+/// Smooth re-raises its full-screen overlay on foreground changes, which puts
+/// our drop target below it and makes Smooth's own drop target receive files
+/// dragged to the saved island position.
+pub(crate) fn keep_above_smooth_overlay() {
+    if SHELF_VISIBLE.load(Ordering::SeqCst) {
+        return;
+    }
+    let raw = HOT_HWND.load(Ordering::SeqCst);
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut core::ffi::c_void);
+    if !unsafe { IsWindowVisible(hwnd).as_bool() } {
+        return;
+    }
+    crate::tray::keep_above_smooth_overlay(hwnd);
 }
 
 /// Recomputes and applies the hot-zone position from the stored configuration.
@@ -220,12 +330,7 @@ pub(crate) fn reposition() {
     }
     let (x, y, w, h) = rect;
     unsafe {
-        let after = if SHELF_VISIBLE.load(Ordering::SeqCst) {
-            HWND_NOTOPMOST
-        } else {
-            HWND_TOPMOST
-        };
-        let _ = SetWindowPos(hwnd, Some(after), x, y, w, h, SWP_NOACTIVATE);
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
     }
 }
 
@@ -412,7 +517,6 @@ unsafe fn create_window() -> Option<HotZone> {
             return None;
         }
         HOT_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         reposition();
         Some(HotZone {
             hwnd,

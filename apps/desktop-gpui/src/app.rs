@@ -896,6 +896,11 @@ pub struct RootView {
     banner: Option<Banner>,
     /// Notification subscription state reported by the receiver.
     notification_sync: NotificationSync,
+    /// Desktop QQ / WeChat clients detected on this PC; their phone packages
+    /// are withheld from notification sync while they remain running.
+    local_clients: crate::local_clients::LocalClients,
+    /// Last process scan time for [`Self::poll_local_clients`].
+    local_clients_checked_at: Option<Instant>,
     /// Local Fluent notification history (newest first, bounded by mc-core).
     notification_history: NotificationHistory,
     /// Selected filter chip in the Notifications tab.
@@ -1630,6 +1635,12 @@ impl RootView {
             log_open: false,
             banner: None,
             notification_sync: NotificationSync::default(),
+            local_clients: if cfg!(test) {
+                crate::local_clients::LocalClients::default()
+            } else {
+                crate::local_clients::detect()
+            },
+            local_clients_checked_at: Some(Instant::now()),
             notification_history: NotificationHistory::default(),
             notification_filter: NotificationFilter::All,
             active_transfers: Vec::new(),
@@ -2703,7 +2714,10 @@ impl RootView {
                         return;
                     }
                     let mut changed = view.poll();
+                    changed |= view.poll_local_clients(cx);
                     changed |= view.tick_shelf(cx);
+                    crate::drag_hotzone::tick_interaction();
+                    crate::tray::keep_surfaces_above_smooth();
                     changed |= view.advance_app_launches(cx);
                     changed |= view.reconcile_media_windows(cx);
                     changed |= view.tick_scrollbars(cx);
@@ -5208,6 +5222,9 @@ impl RootView {
                 if self.settings.notification_sync {
                     self.notification_sync.state = "waiting_mesh".to_owned();
                 }
+                let _ = self
+                    .service
+                    .set_suppressed_notification_packages(self.local_clients.suppressed_packages());
                 let require_approval = self
                     .settings
                     .notification_prefs
@@ -6248,6 +6265,59 @@ impl RootView {
         self.restart_service();
     }
 
+    /// Scans running desktop clients every two seconds and withholds the
+    /// matching phone packages from notification sync while they are logged in.
+    fn poll_local_clients(&mut self, cx: &mut Context<Self>) -> bool {
+        if cfg!(test) {
+            return false;
+        }
+        let now = Instant::now();
+        if self
+            .local_clients_checked_at
+            .is_some_and(|checked| now.duration_since(checked) < Duration::from_secs(2))
+        {
+            return false;
+        }
+        self.local_clients_checked_at = Some(now);
+        let next = crate::local_clients::detect();
+        if next == self.local_clients {
+            return false;
+        }
+        let previous = std::mem::replace(&mut self.local_clients, next);
+        let packages = next.suppressed_packages();
+        if self.service.is_running() && !self.service.set_suppressed_notification_packages(packages)
+        {
+            self.push_log(LogEntry::warn(
+                "本机 QQ/微信状态已变化，但通知同步过滤未能即时生效，请重启服务",
+            ));
+        }
+        let mut changes: Vec<&str> = Vec::new();
+        if next.qq != previous.qq {
+            changes.push(if next.qq {
+                "检测到本机已登录 QQ，已暂停手机 QQ 通知同步"
+            } else {
+                "本机 QQ 已退出，已恢复手机 QQ 通知同步"
+            });
+        }
+        if next.wechat != previous.wechat {
+            changes.push(if next.wechat {
+                "检测到本机已登录微信，已暂停手机微信通知同步"
+            } else {
+                "本机微信已退出，已恢复手机微信通知同步"
+            });
+        }
+        if !changes.is_empty() {
+            self.push_log(LogEntry::info(changes.join("；")));
+        }
+        if self.settings.notification_sync && self.mesh_synced {
+            self.notification_sync.state = "subscribing".to_owned();
+            self.notification_sync.subscribed_count = 0;
+            self.notification_sync.message.clear();
+        }
+        cx.notify();
+        true
+    }
+
     /// Toggles lock-screen notification sync on the running receiver.
     ///
     /// A runtime command rather than a restart: the phone keeps its mesh
@@ -6723,8 +6793,8 @@ impl RootView {
             .collect()
     }
 
-    /// Tab: 概览 — hero, nearby radar, connected Xiaomi devices, recent
-    /// clipboard and recent transfers, all from live state.
+    /// Tab: 概览 — nearby radar, connected devices, recent clipboard and
+    /// recent transfers, all from live state.
     fn render_overview(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
         use ui::lab;
 
@@ -6735,80 +6805,6 @@ impl RootView {
 
         let view_radar = cx.listener(|this, _, _, cx| this.switch_tab(Tab::Share, cx));
         let send_files = cx.listener(|this, _, _, cx| this.switch_tab(Tab::Transfers, cx));
-        let service_line = format!(
-            "小米互传{} · LocalSend{} · 剪贴板{} · 通知{}",
-            if self.status == Status::Stopped {
-                "未运行"
-            } else {
-                "运行中"
-            },
-            if self.localsend.is_running() {
-                "运行中"
-            } else if self.settings.localsend {
-                "已开启未启动"
-            } else {
-                "已关闭"
-            },
-            if self.settings.clipboard {
-                "开启"
-            } else {
-                "关闭"
-            },
-            if self.settings.notification_sync {
-                "开启"
-            } else {
-                "关闭"
-            },
-        );
-        let hero = lab::hero(
-            p,
-            [
-                lab::pill("本地互联", p),
-                div()
-                    .mt(px(4.))
-                    .text_size(px(30.))
-                    .line_height(px(38.))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(argb(p.text))
-                    .child("让设备，自然连接。")
-                    .into_any_element(),
-                div()
-                    .text_size(px(14.))
-                    .line_height(px(20.))
-                    .text_color(argb(p.muted()))
-                    .child("在同一网络中发现设备，快速分享文件与剪贴板。")
-                    .into_any_element(),
-                div()
-                    .mt(px(8.))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(ui::button(
-                        "overview-open-radar",
-                        "查看附近设备",
-                        ui::ButtonVariant::Accent,
-                        p,
-                        view_radar,
-                    ))
-                    .child(ui::button(
-                        "overview-send-files",
-                        "发送文件",
-                        ui::ButtonVariant::Standard,
-                        p,
-                        send_files,
-                    ))
-                    .into_any_element(),
-                div()
-                    .mt(px(4.))
-                    .text_size(px(12.))
-                    .line_height(px(16.))
-                    .text_color(argb(p.muted()))
-                    .child(service_line)
-                    .into_any_element(),
-            ],
-        );
-
         // Nearby devices card with the static radar.
         let ids: Vec<String> = all_peers.iter().map(RadarPeer::id).collect();
         let nodes: Vec<ui::RadarNode<'_>> = all_peers
@@ -6844,10 +6840,21 @@ impl RootView {
             [
                 lab::card_title(
                     &format!("附近设备 · {} 台", all_peers.len()),
-                    vec![lab::pill(
-                        &format!("{xiaomi_online} 小米 · {local_online} LocalSend"),
-                        p,
-                    )],
+                    vec![
+                        lab::pill(
+                            &format!("{xiaomi_online} 小米 · {local_online} LocalSend"),
+                            p,
+                        ),
+                        lab::icon_button(
+                            SharedString::from("overview-open-radar"),
+                            "icons/lab-radar.svg",
+                            16.,
+                            28.,
+                            p.muted(),
+                            p,
+                            view_radar,
+                        ),
+                    ],
                     p,
                 ),
                 radar,
@@ -6865,18 +6872,39 @@ impl RootView {
             ],
         );
 
-        // Connected Xiaomi devices with their cast action.
-        let mut connected_children: Vec<gpui::AnyElement> =
-            vec![lab::card_title("已连接的小米设备", Vec::new(), p)];
-        if connected.is_empty() {
+        // Connected devices: Xiaomi links with their cast action, followed by
+        // online LocalSend peers (LocalSend never casts).
+        let local_peers: Vec<crate::localsend::Peer> = self
+            .localsend
+            .peers
+            .iter()
+            .filter(|peer| !peer.offline())
+            .cloned()
+            .collect();
+        let connected_len = connected.len() + local_peers.len();
+        let mut connected_children: Vec<gpui::AnyElement> = vec![lab::card_title(
+            "已连接设备",
+            vec![lab::icon_button(
+                SharedString::from("overview-send-files"),
+                "icons/lab-send.svg",
+                16.,
+                28.,
+                p.muted(),
+                p,
+                send_files,
+            )],
+            p,
+        )];
+        if connected_len == 0 {
             connected_children.push(lab::hint(
-                "暂无已连接的小米设备；在设备雷达页点击「投屏」或打开小米互传后会自动显示",
+                "暂无已连接设备；在设备雷达页连接小米设备或发现 LocalSend 设备后会自动显示",
                 p,
             ));
         }
-        let connected_len = connected.len();
-        for (index, peer) in connected.into_iter().enumerate() {
-            let last = index + 1 == connected_len;
+        let mut row_index = 0_usize;
+        for peer in connected {
+            let last = row_index + 1 == connected_len;
+            row_index += 1;
             let mirror_peer = peer.clone();
             let is_computer = peer.is_computer();
             let action = if is_computer {
@@ -6899,6 +6927,24 @@ impl RootView {
                     lab::device_tile(ui::DeviceIcon::xiaomi(peer.device_type), 42., false, p),
                     lab::text_block(&peer.name, "小米互传 · 已连接", p),
                     action,
+                ],
+            ));
+        }
+        for peer in local_peers {
+            let last = row_index + 1 == connected_len;
+            row_index += 1;
+            connected_children.push(lab::row(
+                last,
+                p,
+                vec![
+                    lab::device_tile(
+                        ui::DeviceIcon::localsend(&peer.device.info.device_type),
+                        42.,
+                        false,
+                        p,
+                    ),
+                    lab::text_block(peer.name(), peer.protocol_label(), p),
+                    lab::pill("在线", p),
                 ],
             ));
         }
@@ -6993,7 +7039,6 @@ impl RootView {
         self.scroll_page(
             "overview-scroll",
             vec![lab::stack(vec![
-                hero,
                 lab::grid(vec![radar_card], vec![connected_card]),
                 lab::grid(vec![clipboard_card], vec![transfers_card]),
             ])],
@@ -7869,10 +7914,71 @@ impl RootView {
             ));
         }
 
-        // Quick send: dashed drop zone plus staged file summary.
+        // Quick send is split into Xiaomi transfer and LocalSend sections,
+        // each with its own drop/pick target and nearby device list.
+        let mut quick_children: Vec<gpui::AnyElement> = vec![lab::card_title(
+            "快速发送",
+            vec![ui::hyperlink_button(
+                SharedString::from("pick-folders"),
+                Some(ui::Icon::FolderOpen),
+                "选择文件夹…",
+                !self.service.is_busy(),
+                p,
+                pick_folders,
+            )],
+            p,
+        )];
+        if !self.picked.is_empty() {
+            let names: Vec<String> = self
+                .picked
+                .iter()
+                .take(4)
+                .map(|path| {
+                    path.file_name().map_or_else(
+                        || path.to_string_lossy().to_string(),
+                        |name| name.to_string_lossy().to_string(),
+                    )
+                })
+                .collect();
+            let more = self.picked.len().saturating_sub(names.len());
+            let summary = if more > 0 {
+                format!("{} 等 {} 个文件", names.join(" / "), self.picked.len())
+            } else {
+                names.join(" / ")
+            };
+            quick_children.push(
+                div()
+                    .pb(px(12.))
+                    .w_full()
+                    .child(lab::row(
+                        true,
+                        p,
+                        vec![
+                            lab::text_block(
+                                &format!("待发送 · {} 个文件", self.picked.len()),
+                                &summary,
+                                p,
+                            ),
+                            ui::button(
+                                "transfers-clear-picked",
+                                "清除",
+                                ui::ButtonVariant::Standard,
+                                p,
+                                clear_picked,
+                            ),
+                        ],
+                    ))
+                    .into_any_element(),
+            );
+        }
+
+        // Xiaomi transfer drop/click zone.
         let hover_flag = self.hover_flag_by("drop-zone-hover");
         let drag_flag = self.hover_flag_by("drop-zone-drag");
         let drop_zone = lab::drop_zone(
+            "drop-zone",
+            "drop-zone-hover",
+            "drop-zone-drag",
             &hover_flag,
             &drag_flag,
             p,
@@ -7893,13 +7999,13 @@ impl RootView {
                     .line_height(px(24.))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(argb(p.text))
-                    .child("拖拽文件到这里")
+                    .child("拖拽文件到小米互传")
                     .into_any_element(),
                 div()
                     .text_size(px(13.))
                     .line_height(px(18.))
                     .text_color(argb(p.muted()))
-                    .child("或选择文件 / 文件夹")
+                    .child("或点击选择文件")
                     .into_any_element(),
             ],
         );
@@ -7922,7 +8028,7 @@ impl RootView {
                 }
             },
         );
-        let zone = div()
+        let xiaomi_zone = div()
             .id("transfer-drop")
             .debug_selector(|| "transfer-drop".into())
             .w_full()
@@ -7937,71 +8043,217 @@ impl RootView {
                 }),
             )
             .child(drop_zone);
-        let mut quick_children: Vec<gpui::AnyElement> = vec![
-            lab::card_title(
-                "快速发送",
-                vec![ui::hyperlink_button(
-                    SharedString::from("pick-folders"),
-                    Some(ui::Icon::FolderOpen),
-                    "选择文件夹…",
-                    !self.service.is_busy(),
-                    p,
-                    pick_folders,
-                )],
-                p,
-            ),
-            zone.into_any_element(),
-        ];
-        if !self.picked.is_empty() {
-            let names: Vec<String> = self
-                .picked
-                .iter()
-                .take(4)
-                .map(|path| {
-                    path.file_name().map_or_else(
-                        || path.to_string_lossy().to_string(),
-                        |name| name.to_string_lossy().to_string(),
-                    )
-                })
-                .collect();
-            let more = self.picked.len().saturating_sub(names.len());
-            let summary = if more > 0 {
-                format!("{} 等 {} 个文件", names.join(" / "), self.picked.len())
-            } else {
-                names.join(" / ")
-            };
-            quick_children.push(
+
+        // LocalSend drop/click zone (same staged files, separate protocol).
+        let ls_hover_flag = self.hover_flag_by("drop-zone-localsend-hover");
+        let ls_drag_flag = self.hover_flag_by("drop-zone-localsend-drag");
+        let ls_drop_zone = lab::drop_zone(
+            "drop-zone-localsend",
+            "drop-zone-localsend-hover",
+            "drop-zone-localsend-drag",
+            &ls_hover_flag,
+            &ls_drag_flag,
+            p,
+            vec![
                 div()
-                    .pt(px(12.))
-                    .w_full()
-                    .child(lab::row(
-                        true,
-                        p,
-                        vec![
-                            lab::text_block(
-                                &format!("待发送 · {} 个文件", self.picked.len()),
-                                &summary,
-                                p,
-                            ),
-                            ui::button(
-                                "transfers-goto-radar",
-                                "选择设备并发送",
-                                ui::ButtonVariant::Accent,
-                                p,
-                                cx.listener(|this, _, _, cx| this.switch_tab(Tab::Share, cx)),
-                            ),
-                            ui::button(
-                                "transfers-clear-picked",
-                                "清除",
-                                ui::ButtonVariant::Standard,
-                                p,
-                                clear_picked,
-                            ),
-                        ],
-                    ))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(40.))
+                    .h(px(40.))
+                    .rounded(px(12.))
+                    .bg(argb(p.bg_tertiary))
+                    .child(lab::named_icon("send", 20., p.accent_text))
                     .into_any_element(),
-            );
+                div()
+                    .mt(px(4.))
+                    .text_size(px(17.))
+                    .line_height(px(24.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(argb(p.text))
+                    .child("拖拽文件到 LocalSend")
+                    .into_any_element(),
+                div()
+                    .text_size(px(13.))
+                    .line_height(px(18.))
+                    .text_color(argb(p.muted()))
+                    .child("或点击选择文件")
+                    .into_any_element(),
+            ],
+        );
+        let ls_hover_listener = {
+            let flag = ls_hover_flag.clone();
+            cx.listener(move |_, hovered: &bool, _window, cx| {
+                if flag.get() != *hovered {
+                    flag.set(*hovered);
+                    cx.notify();
+                }
+            })
+        };
+        let ls_drag_move = cx.listener(
+            |this, event: &gpui::DragMoveEvent<gpui::ExternalPaths>, _window, cx| {
+                let over = event.bounds.contains(&event.event.position);
+                let flag = this.hover_flag_by("drop-zone-localsend-drag");
+                if flag.get() != over {
+                    flag.set(over);
+                    cx.notify();
+                }
+            },
+        );
+        let pick_files_ls = cx.listener(|this, _, _window, cx| {
+            this.pick_files();
+            let _ = cx;
+        });
+        let localsend_zone = div()
+            .id("transfer-drop-localsend")
+            .debug_selector(|| "transfer-drop-localsend".into())
+            .w_full()
+            .cursor_pointer()
+            .on_click(pick_files_ls)
+            .on_hover(ls_hover_listener)
+            .on_drag_move(ls_drag_move)
+            .on_drop(
+                cx.listener(|this, paths: &gpui::ExternalPaths, _window, cx| {
+                    this.hover_flag_by("drop-zone-localsend-drag")
+                        .set(false);
+                    this.handle_drop(paths.paths(), cx);
+                }),
+            )
+            .child(ls_drop_zone);
+
+        let xiaomi_peers: Vec<Peer> = self.peers.clone();
+        let mut xiaomi_rows: Vec<gpui::AnyElement> = Vec::with_capacity(xiaomi_peers.len());
+        let xiaomi_len = xiaomi_peers.len();
+        for (index, peer) in xiaomi_peers.into_iter().enumerate() {
+            let target = peer.clone();
+            xiaomi_rows.push(lab::row(
+                index + 1 == xiaomi_len,
+                p,
+                vec![
+                    lab::device_tile(ui::DeviceIcon::xiaomi(peer.device_type), 32., false, p),
+                    lab::text_block(&peer.name, &format!("{}:{}", peer.ip, peer.port), p),
+                    ui::button(
+                        SharedString::from(format!("quick-xiaomi-send-{}", peer.did)),
+                        "发送",
+                        ui::ButtonVariant::Accent,
+                        p,
+                        cx.listener(move |this, _, _, cx| {
+                            this.send_to(target.clone(), cx);
+                        }),
+                    ),
+                ],
+            ));
         }
+        let xiaomi_devices: gpui::AnyElement = if xiaomi_rows.is_empty() {
+            div()
+                .pt(px(6.))
+                .child(lab::hint(
+                    "未发现小米互传设备，请在设备雷达页刷新查找",
+                    p,
+                ))
+                .into_any_element()
+        } else {
+            div()
+                .w_full()
+                .pt(px(6.))
+                .flex()
+                .flex_col()
+                .children(xiaomi_rows)
+                .into_any_element()
+        };
+        let xiaomi_section = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(lab::section_label("小米互传", p))
+            .child(xiaomi_zone)
+            .child(xiaomi_devices)
+            .into_any_element();
+
+        let ls_peers: Vec<crate::localsend::Peer> = self
+            .localsend
+            .peers
+            .iter()
+            .filter(|peer| !peer.offline())
+            .cloned()
+            .collect();
+        let mut ls_rows: Vec<gpui::AnyElement> = Vec::with_capacity(ls_peers.len());
+        let ls_len = ls_peers.len();
+        for (index, peer) in ls_peers.into_iter().enumerate() {
+            let target = peer.clone();
+            ls_rows.push(lab::row(
+                index + 1 == ls_len,
+                p,
+                vec![
+                    lab::device_tile(
+                        ui::DeviceIcon::localsend(&peer.device.info.device_type),
+                        32.,
+                        false,
+                        p,
+                    ),
+                    lab::text_block(
+                        peer.name(),
+                        &format!("{} · {}", peer.protocol_label(), peer.address()),
+                        p,
+                    ),
+                    ui::button(
+                        SharedString::from(format!("quick-localsend-send-{index}")),
+                        "发送",
+                        ui::ButtonVariant::Accent,
+                        p,
+                        cx.listener(move |this, _, _, cx| {
+                            this.send_to_local(target.clone(), cx);
+                        }),
+                    ),
+                ],
+            ));
+        }
+        let localsend_devices: gpui::AnyElement = if !self.localsend.is_running() {
+            div()
+                .pt(px(6.))
+                .child(lab::hint(
+                    "LocalSend 协议未启动，请在「设置 → 协议」中开启",
+                    p,
+                ))
+                .into_any_element()
+        } else if ls_rows.is_empty() {
+            div()
+                .pt(px(6.))
+                .child(lab::hint(
+                    "未发现在线的 LocalSend 设备，请在设备雷达页刷新查找",
+                    p,
+                ))
+                .into_any_element()
+        } else {
+            div()
+                .w_full()
+                .pt(px(6.))
+                .flex()
+                .flex_col()
+                .children(ls_rows)
+                .into_any_element()
+        };
+        let localsend_section = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(lab::section_label("LocalSend", p))
+            .child(localsend_zone)
+            .child(localsend_devices)
+            .into_any_element();
+
+        quick_children.push(
+            div()
+                .pt(px(12.))
+                .w_full()
+                .child(lab::grid(
+                    vec![xiaomi_section],
+                    vec![localsend_section],
+                ))
+                .into_any_element(),
+        );
         blocks.push(lab::card("card-quick-send", p, quick_children));
 
         // Receive settings: inbox directory and receive policy.
@@ -8371,31 +8623,37 @@ impl RootView {
                 .into_any_element()
         };
         let mut items: Vec<gpui::AnyElement> = vec![ui::section_header("通知同步", [])];
-        items.push(ui::card(
-            "card-notif-sync",
-            p,
-            [
-                self.switch_row(
-                    "notif-sync",
-                    (
-                        "同步手机锁屏通知",
-                        "仅支持同账号小米设备；手机锁屏时收到的通知以 Windows 通知显示（手机需确认授权）",
-                    ),
-                    notif_on,
-                    p,
-                    toggle_notif,
-                    cx,
+        let mut notif_sync_children: Vec<gpui::AnyElement> = vec![
+            self.switch_row(
+                "notif-sync",
+                (
+                    "同步手机锁屏通知",
+                    "仅支持同账号小米设备；手机锁屏时收到的通知以 Windows 通知显示（手机需确认授权）",
                 ),
-                caption(
-                    &self.notification_sync.summary(),
-                    if notif_on {
-                        p.text_secondary
-                    } else {
-                        p.text_tertiary
-                    },
+                notif_on,
+                p,
+                toggle_notif,
+                cx,
+            ),
+            caption(
+                &self.notification_sync.summary(),
+                if notif_on {
+                    p.text_secondary
+                } else {
+                    p.text_tertiary
+                },
+            ),
+        ];
+        if !self.local_clients.is_empty() {
+            notif_sync_children.push(caption(
+                &format!(
+                    "已检测到本机登录：{}；对应手机应用的通知同步已暂停，退出桌面客户端后自动恢复",
+                    self.local_clients.labels().join("、")
                 ),
-            ],
-        ));
+                p.muted(),
+            ));
+        }
+        items.push(ui::card("card-notif-sync", p, notif_sync_children));
         items.push(div().h(px(8.)).into_any_element());
         items.push(ui::section_header("应用订阅", []));
         items.push(ui::card(
@@ -8746,8 +9004,8 @@ impl RootView {
         }
     }
 
-    /// Files or folders dropped on the send box: recursively expand folders,
-    /// stage them, and send straight away when exactly one device is known.
+    /// Files or folders dropped on either quick-send zone: recursively expand
+    /// folders and stage them so the user picks a Xiaomi or LocalSend target.
     fn handle_drop(&mut self, paths: &[std::path::PathBuf], cx: &mut Context<Self>) {
         let files = mc_daemon::native_send::expand_send_paths(paths);
         if files.is_empty() {
@@ -8756,17 +9014,11 @@ impl RootView {
             return;
         }
         let count = files.len();
-        if self.peers.len() == 1 {
-            let peer = self.peers[0].clone();
-            self.send_files_now(peer, files);
-            cx.notify();
-        } else {
-            self.picked = files;
-            self.push_log(LogEntry::info(format!(
-                "已拖入 {count} 个文件，点击附近设备发送"
-            )));
-            cx.notify();
-        }
+        self.picked = files;
+        self.push_log(LogEntry::info(format!(
+            "已拖入 {count} 个文件，请选择小米互传或 LocalSend 设备发送"
+        )));
+        cx.notify();
     }
 
     /// Sends the picked files to `peer`.

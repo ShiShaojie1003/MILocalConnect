@@ -19,9 +19,10 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DispatchMessageW, EnumWindows, FindWindowW, GetClientRect, GetCursorPos, GetForegroundWindow,
-    GetMessageW, GetWindowRect, GetWindowThreadProcessId, HICON, HWND_NOTOPMOST, HWND_TOPMOST,
-    IDI_APPLICATION, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LoadIconW, PostMessageW,
+    DispatchMessageW, EnumWindows, FindWindowW, GW_HWNDPREV, GetClassNameW, GetClientRect,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindow, GetWindowRect,
+    GetWindowThreadProcessId, HICON, HWND_NOTOPMOST, HWND_TOPMOST, IDI_APPLICATION, IsIconic,
+    IsWindowVisible, IsZoomed, KillTimer, LoadIconW, PostMessageW,
     RegisterClassW, RegisterWindowMessageW, SPI_GETCLIENTAREAANIMATION, SPI_GETWORKAREA, SW_HIDE,
     SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetTimer,
@@ -532,6 +533,75 @@ pub(crate) fn take_drag_hot_drop() -> Option<Vec<PathBuf>> {
 /// Keeps the hidden hot zone beneath a visible shelf and back on top when hidden.
 pub(crate) fn notify_shelf_visibility(visible: bool) {
     crate::drag_hotzone::set_shelf_visible(visible);
+}
+
+/// Class name of Smooth's full-screen / bar overlay windows.
+///
+/// Smooth (`fursonek/smooth`) keeps a topmost shell overlay above the desktop
+/// and re-raises it on every foreground change. Our island and drag hot zone
+/// are topmost as well, so without re-asserting our own z-order they end up
+/// underneath Smooth's overlay: the island is hidden and Smooth's own drop
+/// target intercepts files dragged to the saved position.
+const SMOOTH_OVERLAY_CLASS: &str = "SmoothShell";
+
+/// Whether a Smooth overlay window currently sits above `hwnd` in z-order.
+fn smooth_overlay_above(hwnd: HWND) -> bool {
+    let mut current = hwnd;
+    for _ in 0..128 {
+        let Ok(previous) = (unsafe { GetWindow(current, GW_HWNDPREV) }) else {
+            return false;
+        };
+        if previous.0.is_null() {
+            return false;
+        }
+        let mut class = [0_u16; 64];
+        let len = unsafe { GetClassNameW(previous, &mut class) };
+        if len > 0 && String::from_utf16_lossy(&class[..len as usize]) == SMOOTH_OVERLAY_CLASS {
+            return true;
+        }
+        current = previous;
+    }
+    false
+}
+
+/// Re-asserts `hwnd` as the topmost window when a Smooth overlay rose above it.
+pub(crate) fn keep_above_smooth_overlay(hwnd: HWND) {
+    if hwnd.0.is_null() || !smooth_overlay_above(hwnd) {
+        return;
+    }
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+        );
+    }
+}
+
+/// Keeps whichever floating MCL surface is currently visible above Smooth.
+///
+/// Called once per poll tick (60ms); it does no Win32 z-order work unless a
+/// Smooth overlay is actually above us. The hot zone is only raised while the
+/// shelf is hidden so it never covers the shelf's own drop target.
+pub(crate) fn keep_surfaces_above_smooth() {
+    if let Some(hwnd) = own_shelf_hwnd()
+        && unsafe { IsWindowVisible(hwnd).as_bool() }
+    {
+        keep_above_smooth_overlay(hwnd);
+        return;
+    }
+    crate::drag_hotzone::keep_above_smooth_overlay();
+    // Keep the visible toast above the invisible hot zone after both have
+    // been brought over Smooth.
+    if let Some(hwnd) = own_notification_hwnd()
+        && unsafe { IsWindowVisible(hwnd).as_bool() }
+    {
+        keep_above_smooth_overlay(hwnd);
+    }
 }
 
 /// Asks the tray thread to re-apply the stored hot-zone placement.
@@ -1819,6 +1889,26 @@ pub fn check_notification_permission() -> NotificationPermission {
     }
 }
 
+/// Writes the embedded notification icon to `%APPDATA%\MILocalConnect\icon.png`
+/// and returns its path.
+///
+/// Windows' `IconUri` for an unpackaged AUMID and third-party notification
+/// shells (Smooth resolves the icon through WIC and cannot decode a `.exe`)
+/// both need a real image file, not the executable path.
+fn materialize_app_icon() -> Option<PathBuf> {
+    const ICON_PNG: &[u8] = include_bytes!("../assets/logo.png");
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_exe().ok()?.parent().map(PathBuf::from))?;
+    let dir = base.join("MILocalConnect");
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join("icon.png");
+    if std::fs::read(&path).ok().as_deref() != Some(ICON_PNG) {
+        std::fs::write(&path, ICON_PNG).ok()?;
+    }
+    Some(path)
+}
+
 /// Registers this unpackaged app's AUMID under the current user.
 ///
 /// Windows silently drops WinRT toasts from an unpackaged desktop app that has
@@ -1860,7 +1950,9 @@ pub fn register_app_identity() {
             let _ = RegSetValueExW(key, name, None, REG_SZ, Some(&data));
         };
         write(w!("DisplayName"), "MILocalConnect");
-        if let Ok(exe) = std::env::current_exe() {
+        if let Some(icon) = materialize_app_icon() {
+            write(w!("IconUri"), &icon.to_string_lossy());
+        } else if let Ok(exe) = std::env::current_exe() {
             write(w!("IconUri"), &exe.to_string_lossy());
         }
         write(w!("IconBackgroundColor"), "FF0078D4");
